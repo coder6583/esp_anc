@@ -1,0 +1,20 @@
+# Seeed Studio XIAO ESP32S3
+CONFIG_IDF_TARGET="esp32s3"
+
+# 8 MB flash on the XIAO ESP32S3
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+
+# Console on the USB-C port (USB Serial/JTAG), so the serial monitor can also send input
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Custom partition table: a 3 MB app partition for the song clip
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# 8 MB octal PSRAM (uses GPIO33-37 internally). Only added to the
+# heap_caps allocator, so plain malloc() and DMA buffers stay in internal RAM
+# and the record buffer asks for it with MALLOC_CAP_SPIRAM.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
