@@ -1,0 +1,138 @@
+
+● I added a dual ANC mode (mode 8): two independent ANC loops, each with its own
+  two mics and one speaker. It's now the startup mode. The firmware builds and
+  the plot script compiles, but I haven't run it on the board. The main open
+  question is whether the CPU keeps up with two loops (see below).
+
+  Wiring
+
+  ┌──────┬───────────────────────┬───────────────────────┬────────────────┐
+  │      │ Reference mic (near   │ Error mic (where you  │  Anti-noise    │
+  │      │      the noise)       │      want quiet)      │    speaker     │
+  ├──────┼───────────────────────┼───────────────────────┼────────────────┤
+  │ ANC  │ AIN0                  │ AIN1                  │ L+ / L-        │
+  │ A    │                       │                       │                │
+  ├──────┼───────────────────────┼───────────────────────┼────────────────┤
+  │ ANC  │ AIN2                  │ AIN3                  │ R+ / R-        │
+  │ B    │                       │                       │                │
+  └──────┴───────────────────────┴───────────────────────┴────────────────┘
+
+  Mic wiring is as before (capacitor in series, VCC to 3.3 V). Aim each speaker
+  at its own error mic. The noise has to come from outside: there's no free
+  output for the built-in noise tone in this mode.
+
+  How it runs
+
+  1. Calibration, about 7 s, keep the noise source off: A first (0.5 s silence,
+     3 s white noise on L), then B (silence, white noise on R), with A held
+     silent while B learns its path.
+  2. Then both loops run continuously. The LED is on while ANC is active.
+
+  The log shows each step:
+  ANC: dual: calibrating A (L speaker)
+  ANC A calibrated: SNR … dB, … on. Speaker (L+/L-) -> AIN1 delay N samples …
+  ANC: dual: calibrating B (R speaker)
+  ANC B calibrated: SNR … dB, … on. Speaker (R+/R-) -> AIN3 delay N samples …
+  ANC: dual: ON (A and B)
+
+  Controls
+
+  - D6, BOOT or a: pause and resume both loops.
+  - D7 or cal: recalibrate both.
+  - From any other mode, D6/D7 go back to the last ANC mode you used: 8 for
+    dual, 4 for the single ANC, which is unchanged.
+  - ? prints each loop's calibration SNR, path delay, error-mic level with ANC
+    on and paused, and the reduction in dB.
+
+  Watching it on the plot
+
+  python3 tools/mic4_plot.py /dev/ttyACM0 --keep
+  --keep leaves the board in dual ANC and only turns the stream on. You see all
+  four mics, and the title shows ANC A: ON  ANC B: ON. When you pause and resume
+  with D6, each error mic (AIN1, AIN3) should drop while its loop is on.
+  Without --keep, the script switches to the four-mic monitor as before.
+
+  Check the CPU first
+
+  Two loops do twice the ANC work every sample. After calibration, type ?:
+  - Anc_Process for both: max … cycles per frame (budget 5000) should be well
+    under 5000 (one sample is 5000 CPU cycles at 240 MHz).
+  - overruns, tx underruns and rx overruns should be 0.
+
+  If they're not, you'd hear clicks and the ANC would struggle. The fix would be
+  to shorten the filters or move the ANC work onto core 0, so send me the ?
+  output if the numbers look high.
+
+  If one loop says KEPT OFF (cal SNR too low), its error mic isn't hearing its
+  speaker clearly. Move them closer together and press D7.
+
+❯ wait which pair is calibrated first? also i want to check if the anti-noise
+  is being generated on time. how would i check that
+  ⎿  Referenced file main/main.c
+  ⎿  Read tools/mic4_plot.py (166 lines)
+  ⎿  Read tools/mic_plot.py (204 lines)
+  ⎿  Read main/uart_comm.c (209 lines)
+  ⎿  Read main/uart_comm.h (71 lines)
+
+● Compacted using a summary written while you were away · turn off with
+  "idleCompaction": false in settings.json
+
+  Searched for 1 pattern, ran 1 shell command (ctrl+o to expand)
+
+● A is calibrated first: AIN0/AIN1 with the L+/L- speaker. B (AIN2/AIN3, R+/R-)
+  goes second, and A stays silent while B calibrates. Each pair takes about 3.5
+  s, so it's done about 7 s after startup or after pressing D7.
+
+  "On time" has two parts, and you can check both.
+
+  1. Does the CPU finish every sample in time?
+
+  After calibration, type ? and look at two lines:
+  audio: blocks …, max block … cycles (budget …), overruns 0, tx underruns 0, rx
+  overruns 0
+  … Anc_Process for both: max … cycles per frame (budget 5000)
+  - All three counters at 0 means no sample was ever late or dropped.
+  - The max cycles must stay under 5000; under about 3500 gives you margin.
+
+  If a counter goes up, the speaker gets a gap or a click and the ANC suffers.
+
+  2. Is the anti-noise fast enough to cancel the noise? (the real question)
+
+  The anti-noise is always a little late. The delay is:
+
+    I2S buffering + the codec's ADC and DAC filters + sound travel from the
+  speaker to the error mic.
+
+  The calibration log already measures that whole delay:
+  ANC A calibrated: … delay N samples
+  One sample is 20.8 µs, and sound travels about 0.7 cm per sample. The rule for
+  cancelling broadband noise:
+
+  ▎ The noise has to take longer to travel from the reference mic to the error
+  ▎ mic than the anti-noise path takes. That means the reference mic must be at
+  ▎ least about 0.7 × N cm further toward the noise source than the error mic.
+
+  For example, if N = 30, the reference mic should sit about 21 cm or more
+  upstream of the error mic. If it's closer, the system can still cancel steady
+  or periodic noise like a hum, fan or tone, because those repeat and can be
+  predicted. It can't cancel random noise like hiss or voice.
+
+  Measuring it yourself with the scope
+
+  - Speaker to error mic (secondary path): probe the speaker terminal (L+) and
+    the error mic's MAX4466 output, then press D7. The white-noise burst starts
+    on the speaker first; the gap until the mic reacts is the acoustic part.
+    Everything else in N is electronic latency.
+  - Noise to reference to error (primary path): probe the AIN0 and AIN1 mic
+    outputs and make a sharp sound, like a clap or a tap, on the noise side. The
+    time between the two spikes is your lead time. It needs to be longer than N
+    × 20.8 µs.
+  - Quick symptom check: with ANC on, play a steady tone and then broadband
+    noise from the same spot. If the tone drops a lot and the noise barely
+    changes, latency is the limit and the reference mic needs to move further
+    upstream.
+
+  I can also add a firmware measurement: while ANC is paused, cross-correlate
+  each loop's reference and error mic to get the reference-to-error delay. The ?
+  output would then show lead X samples vs anti-noise path N samples → OK / too
+  slow for each loop, without needing the scope.
