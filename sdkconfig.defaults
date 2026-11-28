@@ -18,3 +18,12 @@ CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+
+# Full CPU speed for the ANC (the ESP32-S3 default is 160 MHz)
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# 1 ms FreeRTOS tick, so the main loop can run every 1 ms (default 10 ms)
+CONFIG_FREERTOS_HZ=1000
+
+# Optimize for speed (-O2): the audio task processes a block every 167 us
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
