@@ -63,6 +63,11 @@ typedef struct
   uint32_t period_len;    /* length of each OFF / ON period, samples */
   uint32_t measure_len;   /* level measurement at the end of each period, samples */
 
+  /* Reference low-pass (Anc_SetLowpass): limits the ANC to frequencies below lp_hz. */
+  uint8_t  lp_on;
+  float    lp_hz;
+  float    lp_b0, lp_b1, lp_b2, lp_a1, lp_a2, lp_z1, lp_z2;
+
   /* Filters. */
   float w[ANC_W_TAPS];
   float s_hat[ANC_S_TAPS];
@@ -119,6 +124,12 @@ typedef struct
 } Anc;
 
 void Anc_Init(Anc *a, float fs, float probe_level);
+
+/* Limit the ANC to frequencies below hz: a 2nd-order Butterworth low-pass on the
+ * reference (-3 dB at hz, -12 dB per octave above), so the anti-noise has no content
+ * above it either. hz <= 0 turns it off (the default after Anc_Init). Can be called
+ * at any time between Anc_Process() calls; it resets only the filter's own state. */
+void Anc_SetLowpass(Anc *a, float fs, float hz);
 
 /* One frame: ref = reference mic, err = error mic (both -1..1). Returns the anti-noise
  * speaker sample (-1..1). The noise source must be silent while a->phase is

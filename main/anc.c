@@ -83,6 +83,29 @@ void Anc_Init(Anc *a, float fs, float probe_level)
   a->phase = ANC_CALIBRATE;
 }
 
+void Anc_SetLowpass(Anc *a, float fs, float hz)
+{
+  a->lp_z1 = a->lp_z2 = 0.0f;
+  if (!(hz > 0.0f) || hz >= 0.45f * fs)
+  {
+    a->lp_on = 0;
+    a->lp_hz = 0.0f;
+    return;
+  }
+  /* 2nd-order Butterworth low-pass (RBJ cookbook, Q = 1/sqrt(2)). */
+  float w0 = 2.0f * 3.14159265f * hz / fs;
+  float c = cosf(w0);
+  float alpha = sinf(w0) / (2.0f * 0.70710678f);
+  float a0 = 1.0f + alpha;
+  a->lp_b0 = 0.5f * (1.0f - c) / a0;
+  a->lp_b1 = (1.0f - c) / a0;
+  a->lp_b2 = a->lp_b0;
+  a->lp_a1 = -2.0f * c / a0;
+  a->lp_a2 = (1.0f - alpha) / a0;
+  a->lp_hz = hz;
+  a->lp_on = 1;
+}
+
 /* Push a sample into a doubled history of length n; returns the newest-first window. */
 ANC_RAMFUNC static float *push(float *hist, uint32_t *idx, uint32_t n, float v)
 {
@@ -208,6 +231,17 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
   {
     /* Remove the predicted anti-noise leakage from the reference. */
     x -= dot(a->f_hat, feedback_window(a), ANC_F_TAPS);
+  }
+  if (a->lp_on)
+  {
+    /* Band-limit the reference (transposed direct form II). W is linear, so the
+     * anti-noise then has nothing above the cutoff either: the ANC leaves the treble
+     * alone instead of adding to it where it cannot cancel. The filtered reference
+     * (xf) is made from this same x, so W's update stays consistent. */
+    float y = a->lp_b0 * x + a->lp_z1;
+    a->lp_z1 = a->lp_b1 * x - a->lp_a1 * y + a->lp_z2;
+    a->lp_z2 = a->lp_b2 * x - a->lp_a2 * y;
+    x = y;
   }
   uint32_t xslot = (a->xi == 0U) ? ANC_S_TAPS - 1U : a->xi - 1U;
   float x_oldest = a->x_hist[xslot];

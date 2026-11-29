@@ -174,6 +174,15 @@ static Audio_Tone tone;
 #define ANC_HZ          500.0f
 #define ANC_NOISE_LEVEL 0.25f    /* -12 dBFS */
 #define ANC_PROBE_LEVEL 0.1f     /* calibration white noise peak, -20 dBFS */
+/* ANC frequency limit (both ANC modes): the reference is low-passed at this frequency,
+ * so the anti-noise only works below it (-3 dB at the cutoff, -12 dB per octave above).
+ * ANC cancels low frequencies well; higher up the reference rarely leads the error mic
+ * by enough, the speaker -> mic model is weakest and the quiet zone is only a few cm,
+ * so there the anti-noise mostly adds sound. 0 = no limit. Command "lp <Hz>". */
+#define ANC_LP_HZ 1000U
+static volatile uint32_t anc_lp_hz = ANC_LP_HZ;
+static uint32_t anc_lp_applied_single = UINT32_MAX;   /* audio task only */
+static uint32_t anc_lp_applied_dual = UINT32_MAX;
 static volatile uint8_t anc_continuous = ANC_CONTINUOUS;
 static volatile uint8_t anc_play_noise = ANC_PLAY_NOISE;
 Anc anc;
@@ -855,6 +864,13 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         anc_reduction_db = anc_reduction_vs_ref_db = 0.0f;
         anc.continuous = anc_continuous;
         Audio_ToneSet(&anc_noise, ANC_HZ, 48000.0f, ANC_NOISE_LEVEL);
+        anc_lp_applied_single = UINT32_MAX;   /* Anc_Init cleared the low-pass */
+      }
+      uint32_t lp_hz = anc_lp_hz;
+      if (lp_hz != anc_lp_applied_single)
+      {
+        Anc_SetLowpass(&anc, 48000.0f, (float)lp_hz);
+        anc_lp_applied_single = lp_hz;
       }
       Anc_Phase phase_before = anc.phase;
       uint32_t t_anc = esp_cpu_get_cycle_count();
@@ -1002,6 +1018,14 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         }
         dual_enabled = 1;
         dual_stage = DUAL_CAL_A;
+        anc_lp_applied_dual = UINT32_MAX;   /* Anc_Init cleared the low-pass */
+      }
+      uint32_t lp_hz = anc_lp_hz;
+      if (lp_hz != anc_lp_applied_dual)
+      {
+        Anc_SetLowpass(&anc_dual[0], 48000.0f, (float)lp_hz);
+        Anc_SetLowpass(&anc_dual[1], 48000.0f, (float)lp_hz);
+        anc_lp_applied_dual = lp_hz;
       }
       float anti[2] = { 0.0f, 0.0f };
       uint32_t t_anc = esp_cpu_get_cycle_count();
@@ -1160,6 +1184,8 @@ static void print_help(void)
   ESP_LOGI(TAG, "  n      ANC demo: noise tone on the other output (%s) on/off",
            NOISE_SPEAKER ? "R+/R-" : "L+/L-");
   ESP_LOGI(TAG, "  c      ANC demo: continuous / alternating 3 s off-on (next calibration)");
+  ESP_LOGI(TAG, "  lp N   ANC only below N Hz (now %lu; 0 = full band), takes effect at once",
+           (unsigned long)anc_lp_hz);
   ESP_LOGI(TAG, "  split  record test: mic 1 first half, mic 2 second half");
   ESP_LOGI(TAG, "  ?      status");
 }
@@ -1216,6 +1242,17 @@ static void print_status(void)
            (unsigned long)(AUDIO_BLOCK_FRAMES * AUDIO_FRAME_CYCLES), (unsigned long)audio_overruns,
            (unsigned long)audio_tx_underruns, (unsigned long)audio_rx_overruns,
            (unsigned long)audio_sai_errors);
+  if (audio_mode == 4 || audio_mode == 8)
+  {
+    if (anc_lp_hz == 0U)
+    {
+      ESP_LOGI(TAG, "ANC frequency limit: off (full band)");
+    }
+    else
+    {
+      ESP_LOGI(TAG, "ANC frequency limit: below %lu Hz", (unsigned long)anc_lp_hz);
+    }
+  }
   if (audio_mode == 4)
   {
     ESP_LOGI(TAG, "ANC: %s, %s, noise tone %s, cal SNR %.1f dB, residual %.1f dB",
@@ -1318,6 +1355,29 @@ static void handle_command(const char *line)
     anc_play_noise = !anc_play_noise;
     ESP_LOGI(TAG, "ANC noise tone on %s: %s", NOISE_SPEAKER ? "R+/R-" : "L+/L-",
              anc_play_noise ? "on" : "off");
+  }
+  else if (line[0] == 'l' && line[1] == 'p' && (line[2] == '\0' || line[2] == ' '))
+  {
+    if (line[2] == ' ')
+    {
+      char *end;
+      long hz = strtol(&line[3], &end, 10);
+      if (end == &line[3] || *end != '\0' || hz < 0 || hz > 20000)
+      {
+        ESP_LOGW(TAG, "lp: give a cutoff in Hz, e.g. \"lp 800\" (0 = no limit)");
+        return;
+      }
+      anc_lp_hz = (uint32_t)hz;
+    }
+    if (anc_lp_hz == 0U)
+    {
+      ESP_LOGI(TAG, "ANC frequency limit: off (full band)");
+    }
+    else
+    {
+      ESP_LOGI(TAG, "ANC frequency limit: below %lu Hz (-3 dB there, -12 dB/octave above)",
+               (unsigned long)anc_lp_hz);
+    }
   }
   else if (strcmp(line, "c") == 0)
   {
