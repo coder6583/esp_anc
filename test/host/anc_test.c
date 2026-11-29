@@ -18,7 +18,7 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
 
-typedef enum { TONE, TWO_TONES, WHITE } Noise;
+typedef enum { TONE, TWO_TONES, WHITE, LOW_TONE } Noise;
 
 typedef struct
 {
@@ -27,6 +27,8 @@ typedef struct
   float gr, gp, gs, gfb;
   int dr, dp, ds, dfb;
   float hum;        /* electrical interference on the error mic only (60 Hz + harmonics) */
+  uint8_t weak_lf;  /* 1 = secondary path weak at low frequencies like the board's small
+                     * speaker (-25 dB at 200 Hz vs its high-frequency gain) */
 } Room;
 
 static float at(const float *buf, int n, int d)
@@ -47,6 +49,7 @@ static float noise_sample(Noise type, int n)
   switch (type)
   {
     case TONE:      return 0.25f * sinf(2.0f * (float)M_PI * 500.0f * t);
+    case LOW_TONE:  return 0.05f * sinf(2.0f * (float)M_PI * 200.0f * t);
     case TWO_TONES: return 0.15f * sinf(2.0f * (float)M_PI * 300.0f * t)
                          + 0.15f * sinf(2.0f * (float)M_PI * 700.0f * t + 1.0f);
     default:        return 0.1f * rnd();
@@ -62,6 +65,8 @@ static uint8_t neutralize = 1;
 static float test_max_out = 0.9f;
 static float quiet_s = 0.0f;   /* noise source silent this long after calibration */
 static float max_anti_quiet;   /* largest anti-noise during that silence */
+static float test_lp_hz = 0.0f;   /* reference low-pass (Anc_SetLowpass), 0 = off */
+static uint8_t test_enabled = 1;  /* 0 = ANC paused after calibration (OFF level) */
 #define TEST_MU_W 0.005f   /* the algorithm's tuned step size; the firmware's may differ */
 
 static void run(const Room *r, float seconds, uint8_t continuous)
@@ -76,12 +81,14 @@ static void run(const Room *r, float seconds, uint8_t continuous)
   anc.neutralize = neutralize;
   anc.mu_w = TEST_MU_W;
   anc.max_out = test_max_out;
+  Anc_SetLowpass(&anc, FS, test_lp_hz);
   max_anti = 0.0f;
   max_anti_quiet = 0.0f;
   int quiet_end = -1;
   for (int n = 0; n < (int)(seconds * FS); n++)
   {
     uint8_t was_cal = (anc.phase == ANC_CALIBRATE);
+    if (!was_cal) anc.enabled = test_enabled;
     float anti = Anc_Process(&anc, ref, err);
     if (anc.phase != ANC_CALIBRATE && fabsf(anti) > max_anti) max_anti = fabsf(anti);
     /* The noise source is silent during calibration, as the firmware does. */
@@ -95,8 +102,9 @@ static void run(const Room *r, float seconds, uint8_t continuous)
     ref = r->gr * at(noise_h, n, r->dr) + r->gfb * at(anti_h, n, r->dfb) + hiss;
     float t = (float)n / FS;
     float hum = r->hum * (sinf(2.0f * (float)M_PI * 60.0f * t) + 0.5f * sinf(2.0f * (float)M_PI * 180.0f * t));
-    err = r->gp * at(noise_h, n, r->dp)
-          + r->gs * (at(anti_h, n, r->ds) - 0.4f * at(anti_h, n, r->ds + 6)) + hiss + hum;
+    float path = r->weak_lf ? at(anti_h, n, r->ds) - 0.95f * at(anti_h, n, r->ds + 1)
+                            : at(anti_h, n, r->ds) - 0.4f * at(anti_h, n, r->ds + 6);
+    err = r->gp * at(noise_h, n, r->dp) + r->gs * path + hiss + hum;
   }
 }
 
@@ -123,13 +131,13 @@ static float check(const Room *r, float min_reduction_db)
 int main(void)
 {
   /*                 name                                noise      gr    gp    gs    gfb    dr   dp   ds   dfb */
-  Room tone      = { "500 Hz tone, 2.3 ms path",          TONE,      0.5f, 0.4f, 0.3f, 0.0f,  10,  60, 110, 0, 0.0f };
-  Room tones     = { "300 + 700 Hz, 2.3 ms path",         TWO_TONES, 0.5f, 0.4f, 0.3f, 0.0f,  10,  60, 110, 0, 0.0f };
-  Room feedback  = { "500 Hz tone, anti leaks into ref",  TONE,      0.5f, 0.4f, 0.3f, 0.1f,  10,  60, 110, 40, 0.0f };
-  Room causal    = { "white noise, ref 2.7 ms early",     WHITE,     0.5f, 0.4f, 0.3f, 0.0f,   5, 135, 110, 0, 0.0f };
-  Room noncausal = { "white noise, ref NOT early enough", WHITE,     0.5f, 0.4f, 0.3f, 0.0f,  10,  60, 110, 0, 0.0f };
+  Room tone      = { "500 Hz tone, 2.3 ms path",          TONE,      0.5f, 0.4f, 0.3f, 0.0f,  10,  60, 110, 0, 0.0f, 0 };
+  Room tones     = { "300 + 700 Hz, 2.3 ms path",         TWO_TONES, 0.5f, 0.4f, 0.3f, 0.0f,  10,  60, 110, 0, 0.0f, 0 };
+  Room feedback  = { "500 Hz tone, anti leaks into ref",  TONE,      0.5f, 0.4f, 0.3f, 0.1f,  10,  60, 110, 40, 0.0f, 0 };
+  Room causal    = { "white noise, ref 2.7 ms early",     WHITE,     0.5f, 0.4f, 0.3f, 0.0f,   5, 135, 110, 0, 0.0f, 0 };
+  Room noncausal = { "white noise, ref NOT early enough", WHITE,     0.5f, 0.4f, 0.3f, 0.0f,  10,  60, 110, 0, 0.0f, 0 };
   /* Error mic dominated by electrical hum that no anti-noise can cancel. */
-  Room hum       = { "500 Hz tone + loud hum on mic 2",   TONE,      0.5f, 0.05f, 0.3f, 0.0f, 10,  60, 110, 0, 0.25f };
+  Room hum       = { "500 Hz tone + loud hum on mic 2",   TONE,      0.5f, 0.05f, 0.3f, 0.0f, 10,  60, 110, 0, 0.25f, 0 };
 
   check(&tone, 20.0f);
   check(&tones, 20.0f);
@@ -164,7 +172,7 @@ int main(void)
 
   /* Anti-noise leaking strongly into the reference mic through the electronics (supply /
    * ground), with the same DMA delay as the secondary path but no air delay. */
-  Room leaky = { "500 Hz tone, strong electrical leak", TONE, 0.5f, 0.4f, 0.3f, 0.6f, 10, 60, 110, 100, 0.0f };
+  Room leaky = { "500 Hz tone, strong electrical leak", TONE, 0.5f, 0.4f, 0.3f, 0.6f, 10, 60, 110, 100, 0.0f, 0 };
   neutralize = 0;
   run(&leaky, CAL_S + 6.0f * 5.0f, 0);
   float red_without = anc.reduction_db;
@@ -181,7 +189,7 @@ int main(void)
 
   /* Broadband noise with a strong electrical leak: the leak colours the reference, which
    * W cannot absorb, so here neutralization makes the difference. */
-  Room leaky_wb = { "white noise (causal), strong leak", WHITE, 0.5f, 0.4f, 0.3f, 0.6f, 5, 135, 110, 100, 0.0f };
+  Room leaky_wb = { "white noise (causal), strong leak", WHITE, 0.5f, 0.4f, 0.3f, 0.6f, 5, 135, 110, 100, 0.0f, 0 };
   neutralize = 0;
   run(&leaky_wb, CAL_S + 6.0f * 5.0f, 0);
   float wb_without = anc.reduction_db;
@@ -215,6 +223,23 @@ int main(void)
   CHECK(max_anti <= 0.25f + 1e-6f);
   CHECK(anc.resets == 0);
   CHECK(anc.level_on_db < off - 3.0f);
+
+  /* Small speaker (weak below ~500 Hz) with the ANC limited to 400 Hz, as on the board:
+   * the step normalization must use the path's gain in that band, not its all-band
+   * average, or every step is ~30x too small and a 200 Hz tone takes many seconds to
+   * cancel. Level 2-3 s after calibration vs the same with ANC paused. */
+  Room lowpath = { "200 Hz tone, weak LF path, lp 400", LOW_TONE, 0.5f, 0.4f, 1.0f, 0.0f, 10, 60, 110, 0, 0.0f, 1 };
+  test_lp_hz = 400.0f;
+  test_enabled = 0;
+  run(&lowpath, CAL_S + 3.0f, 1);
+  float lp_off = anc.level_on_db;
+  test_enabled = 1;
+  run(&lowpath, CAL_S + 3.0f, 1);
+  printf("%-34s cal SNR %5.1f dB, 2-3 s after start: off %6.1f, on %6.1f dBFS, reduction %5.1f dB\n",
+         lowpath.name, anc.cal_snr_db, lp_off, anc.level_on_db, lp_off - anc.level_on_db);
+  CHECK(anc.cal_ok);
+  CHECK(lp_off - anc.level_on_db > 20.0f);
+  test_lp_hz = 0.0f;
 
   printf("anc tests: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);
   return fails != 0;

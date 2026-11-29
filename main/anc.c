@@ -15,7 +15,9 @@
  * slower (~1-2 s) and more forgiving. */
 #define ANC_MU_W        0.001f
 #define ANC_LEAK        2e-5f    /* W decays with a ~1 s time constant if nothing drives it */
-#define ANC_DC_POLE     0.995f   /* DC blocker corner ~40 Hz at 48 kHz */
+#define ANC_DC_POLE     0.9995f  /* DC blocker corner ~3.8 Hz at 48 kHz (time constant
+                                  * 2000 samples, 42 ms); low enough to leave snoring's
+                                  * 50-100 Hz fundamental untouched */
 /* Anti-noise limit: -12 dBFS, the level of the test tones. The loudest the speaker can
  * ever play during ANC, even if the filter runs away. Raise only with care. */
 #define ANC_MAX_OUT     0.25f
@@ -83,6 +85,48 @@ void Anc_Init(Anc *a, float fs, float probe_level)
   a->phase = ANC_CALIBRATE;
 }
 
+/* Power gains of the reference low-pass alone (e_l) and of the low-pass followed by
+ * s_hat (e_ls), from their impulse responses. Without the low-pass: 1 and s_energy.
+ * The speaker -> mic path is much weaker at low frequencies than its all-band average
+ * (s_energy), so with the low-pass on, s_energy overstates the xf power ~15-25 dB. */
+#define ANC_LP_TAIL 512U   /* samples after s_hat for the low-pass to ring out */
+static void band_gain(const Anc *a, float *e_l, float *e_ls)
+{
+  if (!a->lp_on)
+  {
+    *e_l = 1.0f;
+    *e_ls = a->s_energy;
+    return;
+  }
+  float z1 = 0.0f, z2 = 0.0f, q1 = 0.0f, q2 = 0.0f, sl = 0.0f, sls = 0.0f;
+  for (uint32_t n = 0; n < ANC_S_TAPS + ANC_LP_TAIL; n++)
+  {
+    float in = (n < ANC_S_TAPS) ? a->s_hat[n] : 0.0f;
+    float y = a->lp_b0 * in + z1;
+    z1 = a->lp_b1 * in - a->lp_a1 * y + z2;
+    z2 = a->lp_b2 * in - a->lp_a2 * y;
+    sls += y * y;
+    float d = (n == 0U) ? 1.0f : 0.0f;
+    float h = a->lp_b0 * d + q1;
+    q1 = a->lp_b1 * d - a->lp_a1 * h + q2;
+    q2 = a->lp_b2 * d - a->lp_a2 * h;
+    sl += h * h;
+  }
+  *e_l = (sl > 0.0f) ? sl : 1.0f;
+  *e_ls = sls;
+}
+
+/* Step normalization terms for the current low-pass (after calibration). */
+static void set_band(Anc *a, float e_l, float e_ls)
+{
+  a->s_band = e_ls / e_l;
+  a->xf_floor = ANC_XF_FLOOR_GAIN * a->bg_white * e_ls;
+  if (a->xf_floor < ANC_XF_POWER_MIN)
+  {
+    a->xf_floor = ANC_XF_POWER_MIN;
+  }
+}
+
 void Anc_SetLowpass(Anc *a, float fs, float hz)
 {
   a->lp_z1 = a->lp_z2 = 0.0f;
@@ -90,20 +134,29 @@ void Anc_SetLowpass(Anc *a, float fs, float hz)
   {
     a->lp_on = 0;
     a->lp_hz = 0.0f;
-    return;
   }
-  /* 2nd-order Butterworth low-pass (RBJ cookbook, Q = 1/sqrt(2)). */
-  float w0 = 2.0f * 3.14159265f * hz / fs;
-  float c = cosf(w0);
-  float alpha = sinf(w0) / (2.0f * 0.70710678f);
-  float a0 = 1.0f + alpha;
-  a->lp_b0 = 0.5f * (1.0f - c) / a0;
-  a->lp_b1 = (1.0f - c) / a0;
-  a->lp_b2 = a->lp_b0;
-  a->lp_a1 = -2.0f * c / a0;
-  a->lp_a2 = (1.0f - alpha) / a0;
-  a->lp_hz = hz;
-  a->lp_on = 1;
+  else
+  {
+    /* 2nd-order Butterworth low-pass (RBJ cookbook, Q = 1/sqrt(2)). */
+    float w0 = 2.0f * 3.14159265f * hz / fs;
+    float c = cosf(w0);
+    float alpha = sinf(w0) / (2.0f * 0.70710678f);
+    float a0 = 1.0f + alpha;
+    a->lp_b0 = 0.5f * (1.0f - c) / a0;
+    a->lp_b1 = (1.0f - c) / a0;
+    a->lp_b2 = a->lp_b0;
+    a->lp_a1 = -2.0f * c / a0;
+    a->lp_a2 = (1.0f - alpha) / a0;
+    a->lp_hz = hz;
+    a->lp_on = 1;
+  }
+  if (a->phase != ANC_CALIBRATE)
+  {
+    /* s_hat is known: follow the new band (calibration does this itself). */
+    float e_l, e_ls;
+    band_gain(a, &e_l, &e_ls);
+    set_band(a, e_l, e_ls);
+  }
 }
 
 /* Push a sample into a doubled history of length n; returns the newest-first window. */
@@ -255,8 +308,9 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
 
   if (a->phase == ANC_CALIBRATE && a->t < a->quiet_len)
   {
-    /* Silent start: measure the error mic's own background (after the DC blocker settles). */
-    if (a->t >= a->quiet_len / 4U)
+    /* Silent start: measure the error mic's own background (after the DC blocker settles:
+     * half of quiet_len is ~6 time constants). */
+    if (a->t >= a->quiet_len / 2U)
     {
       a->quiet_acc += e * e;
       a->quiet_ref_acc += x * x;
@@ -306,14 +360,14 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
       a->cal_snr_db = (heard > 0.0f && background > 0.0f) ? 10.0f * log10f(heard / background)
                       : (heard > 0.0f ? 60.0f : -60.0f);
       a->cal_ok = (a->cal_snr_db >= a->min_cal_snr_db);
-      /* Step floor: the reference background through s_hat (white-noise estimate). */
+      /* Step floor: the reference background through s_hat (white-noise estimate),
+       * over the band the low-pass passes. */
       float ref_bg = a->quiet_ref_acc / (float)(a->quiet_count ? a->quiet_count : 1U);
       a->s_energy = dot(a->s_hat, a->s_hat, ANC_S_TAPS);
-      a->xf_floor = ANC_XF_FLOOR_GAIN * ref_bg * a->s_energy;
-      if (a->xf_floor < ANC_XF_POWER_MIN)
-      {
-        a->xf_floor = ANC_XF_POWER_MIN;
-      }
+      float e_l, e_ls;
+      band_gain(a, &e_l, &e_ls);
+      a->bg_white = ref_bg / e_l;
+      set_band(a, e_l, e_ls);
       a->leak_reduction_db = (a->leak_acc > 0.0f && a->leak_resid_acc > 0.0f)
                                ? 10.0f * log10f(a->leak_acc / a->leak_resid_acc) : 0.0f;
       a->report_phase = ANC_CALIBRATE;
@@ -372,7 +426,7 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
     /* When a sound starts, the error mic hears it before the filtered reference has
      * built up (s_hat delays it): also normalize by the raw reference energy through
      * s_hat's gain, which rises as soon as the reference mic hears the sound. */
-    float p_ref = a->x_energy * a->s_energy * ((float)ANC_W_TAPS / (float)ANC_S_TAPS)
+    float p_ref = a->x_energy * a->s_band * ((float)ANC_W_TAPS / (float)ANC_S_TAPS)
                   * ANC_REF_NORM_WEIGHT;
     if (p < p_ref)
     {

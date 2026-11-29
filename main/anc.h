@@ -87,6 +87,13 @@ typedef struct
   float    xf_energy;                 /* sum of xf^2 over the W window (running) */
   float    x_energy;                  /* sum of reference^2 over the S window (running) */
   float    s_energy;                  /* sum of s_hat^2 (set by calibration) */
+  float    s_band;                    /* s_hat's power gain over the band the reference
+                                         low-pass passes (= s_energy without it): the
+                                         step normalization's estimate of xf power per
+                                         unit of reference power */
+  float    bg_white;                  /* reference background as white-noise power (the
+                                         measured background / the low-pass's power gain
+                                         at calibration), so xf_floor can follow lp changes */
 
   /* DC blockers for the two mics. */
   float ref_x1, ref_y1, err_x1, err_y1;
