@@ -179,7 +179,7 @@ static Audio_Tone tone;
  * ANC cancels low frequencies well; higher up the reference rarely leads the error mic
  * by enough, the speaker -> mic model is weakest and the quiet zone is only a few cm,
  * so there the anti-noise mostly adds sound. 0 = no limit. Command "lp <Hz>". */
-#define ANC_LP_HZ 1000U
+#define ANC_LP_HZ 400U
 static volatile uint32_t anc_lp_hz = ANC_LP_HZ;
 static uint32_t anc_lp_applied_single = UINT32_MAX;   /* audio task only */
 static uint32_t anc_lp_applied_dual = UINT32_MAX;
