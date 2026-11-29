@@ -134,7 +134,13 @@ static i2s_chan_handle_t i2s_rx;
  * 7 = four-mic level monitor, AIN0-AIN3 (see below; not on the STM32),
  * 8 = dual ANC: two ANC loops with two mics and one speaker each (see below; not on the
  *     STM32). The start-up mode. */
-volatile uint8_t audio_mode = 8;
+/* 1 = single-system build: only the ANC demo's one loop (AIN0 reference, AIN1 error,
+ * anti-noise on ANC_SPEAKER) is ever active. The board starts in mode 4, D6 / D7 go to
+ * mode 4, the other output (NOISE_SPEAKER) stays silent in mode 4 (command "n" is
+ * disabled), and dual ANC (mode 8) cannot be started. AIN2 / AIN3 are not used by the
+ * ANC. Set to 0 to get dual ANC back as the start-up mode. */
+#define SINGLE_ANC_ONLY 0
+volatile uint8_t audio_mode = SINGLE_ANC_ONLY ? 4 : 8;
 #define TONE_HZ    200.0f
 #define TONE_LEVEL 0.25f     /* peak, fraction of full scale: -12 dBFS */
 static Audio_Tone tone;
@@ -157,6 +163,12 @@ static Audio_Tone tone;
  * also reports "ANC,off,<level>" and "ANC,on,<level>,<reduction>" (anc.reduction_db).
  * Both settings take effect the next time the demo starts (command "4"). */
 #define ANC_CONTINUOUS  1
+/* Which codec input is which mic in the ANC demo (mode 4): 0 = AIN0 reference, AIN1
+ * error (as wired originally); 1 = swapped, AIN1 reference, AIN0 error. Everything in
+ * mode 4 follows it, including "?" (mic1 = reference, mic2 = error). */
+#define ANC_SWAP_MICS   0
+#define ANC_REF_IN      (ANC_SWAP_MICS ? 1U : 0U)
+#define ANC_ERR_IN      (ANC_SWAP_MICS ? 0U : 1U)
 /* Codec output for the anti-noise: 0 = left (L+ / L-, as on the STM32), 1 = right
  * (R+ / R-). The noise tone (command "n") and the crosstalk test follow it: the noise
  * goes to the other output, the crosstalk tone to this one. */
@@ -168,9 +180,29 @@ static Audio_Tone tone;
 #define ANC_HZ          500.0f
 #define ANC_NOISE_LEVEL 0.25f    /* -12 dBFS */
 #define ANC_PROBE_LEVEL 0.1f     /* calibration white noise peak, -20 dBFS */
+/* ANC frequency limit (both ANC modes): the reference is low-passed at this frequency,
+ * so the anti-noise only works below it (-3 dB at the cutoff, -12 dB per octave above).
+ * ANC cancels low frequencies well; above ~1 kHz the reference rarely leads the error
+ * mic by enough, the speaker -> mic model is weakest, and the quiet zone is only a few
+ * cm, so there the anti-noise mostly adds sound. 0 = no limit. Command "lp <Hz>". */
+#define ANC_LP_HZ 1000U
+static volatile uint32_t anc_lp_hz = ANC_LP_HZ;
+static uint32_t anc_lp_applied_single = UINT32_MAX;   /* audio_task only */
+static uint32_t anc_lp_applied_dual = UINT32_MAX;
 static volatile uint8_t anc_continuous = ANC_CONTINUOUS;
 static volatile uint8_t anc_play_noise = ANC_PLAY_NOISE;
 Anc anc;
+/* ANC algorithm (both ANC modes), anc.h Anc_Config:
+ *   ANC_ALGO 1 = snore algorithm: frequency-weighted (500 Hz), dilated (128 taps x 8),
+ *                leaky (2e-6) FxLMS, 3.8 Hz DC blocker, 6 s low-frequency calibration +
+ *                2 s validation, adaptation gate and output ramp
+ *   ANC_ALGO 0 = the original FxLMS, unchanged (baseline for comparisons)
+ * Commands: "algo 0|1" loads that preset, "set <name> <value>" changes one setting (so
+ * each feature can be tried on its own), "cfg" lists them. Step size, leakage, update
+ * interval and gate apply at once; the rest at the next calibration ("cal"). */
+#define ANC_ALGO 1
+static Anc_Config anc_cfg;               /* changed by the command handler only */
+static volatile uint32_t anc_cfg_gen;    /* +1 on every change */
 /* Anc_Process() execution time, from the CPU cycle counter (240 cycles = 1 us; one
  * frame is AUDIO_FRAME_CYCLES = 5000 cycles, a block of AUDIO_BLOCK_FRAMES 40000).
  * All-time maxima per ANC phase (command "?"), plus a 1 s window sent as
@@ -222,8 +254,9 @@ static uint8_t anc_meas_have_on, anc_meas_have_off;
 
 /* Dual ANC (audio_mode 8, not on the STM32): two independent copies of the ANC demo,
  * one per speaker, using all four mics:
- *   ANC A: reference AIN0, error AIN1, anti-noise on the left output (L+ / L-)
- *   ANC B: reference AIN2, error AIN3, anti-noise on the right output (R+ / R-)
+ *   ANC A: reference AIN0, error AIN1, anti-noise on the right output (R+ / R-), the
+ *          same speaker as the single ANC demo (ANC_SPEAKER)
+ *   ANC B: reference AIN2, error AIN3, anti-noise on the left output (L+ / L-)
  * Calibration runs one loop at a time, so each learns its own speaker -> error mic path
  * without the other speaker's probe noise or anti-noise in it: A calibrates (B silent),
  * then B calibrates (A's anti-noise held silent), then both run, continuously. Keep the
@@ -237,10 +270,26 @@ typedef struct
   uint8_t spk;          /* codec output: 0 = left, 1 = right */
 } Dual_Cfg;
 static const Dual_Cfg dual_cfg[2] = {
-  { "A", 0, 1, 0 },
-  { "B", 2, 3, 1 },
+  { "A", 0, 1, 1 },
+  { "B", 2, 3, 0 },
 };
 Anc anc_dual[2];
+/* 1 = each loop also learns its speaker -> the other loop's error mic during its
+ * calibration and adapts to quiet both error mics (two-error-mic FxLMS). Without it each
+ * loop treats the other's anti-noise as noise to cancel, and the two fight through the
+ * cross paths (echo / ringing). 0 = two independent loops, as before. */
+#define DUAL_CROSS_PATHS 0
+/* Loop A runs in audio_task (core 1), loop B in dual_worker (core 0), one 8-frame block
+ * at a time in parallel: audio_task wakes the worker at the start of the block and
+ * waits for it at the end. dual_cycles_max[i] = longest Anc_Process() of loop i, per
+ * frame, in cycles (each core has the full AUDIO_FRAME_CYCLES budget). */
+#define DUAL_WORKER_CORE 0
+static TaskHandle_t dual_worker_handle;
+static const uint32_t *volatile dual_worker_rx;
+static float dual_anti[2][AUDIO_BLOCK_FRAMES];
+static volatile uint32_t dual_worker_done;
+volatile uint32_t dual_cycles_max[2];
+volatile uint32_t dual_worker_waits_max;   /* longest wait for core 0 at the block end */
 typedef enum { DUAL_CAL_A, DUAL_CAL_B, DUAL_RUN } Dual_Stage;
 static volatile Dual_Stage dual_stage;
 static volatile uint8_t dual_enabled = 1;   /* both loops on (1) or paused (0) */
@@ -249,17 +298,22 @@ static volatile uint8_t dual_enabled = 1;   /* both loops on (1) or paused (0) *
  * sine-equivalent. */
 typedef struct
 {
-  float acc_ref, acc_err, acc_out;
+  float acc_ref, acc_err, acc_out, acc_band;
+  Anc_BqState bp_hp, bp_lp;                    /* error mic, 50-500 Hz */
   uint32_t n;
   uint8_t enabled;
   uint8_t have_on, have_off;
   volatile float ref_db, err_db, out_db;       /* latest window */
   volatile float err_on_db, err_off_db;        /* latest error mic level on / paused */
   volatile float reduction_db;                 /* err_off_db - err_on_db */
+  volatile float band_db, band_on_db, band_off_db, band_reduction_db;  /* 50-500 Hz */
 } Dual_Meas;
+static Anc_Bq meas_bp_hp, meas_bp_lp;            /* set in app_main */
+/* Anc_Process() cycles per loop: sum and count since the last "?" (average). */
+static volatile uint32_t dual_cyc_sum[2], dual_cyc_n[2];
 static Dual_Meas dual_meas[2];
 /* The last ANC mode used (4 = single, 8 = dual): where D6 / D7 go from other modes. */
-static volatile uint8_t anc_home_mode = 8;
+static volatile uint8_t anc_home_mode = SINGLE_ANC_ONLY ? 4 : 8;
 
 /* Speaker identification test (audio_mode 5): 1 s of a low tone (440 Hz) on speaker 1
  * (left) with the LED on, then 1 s of a high tone (880 Hz) on speaker 2 (right) with the
@@ -289,6 +343,18 @@ volatile float xtalk_off_db[2];
 volatile float xtalk_gain_db[2];
 static volatile uint8_t xtalk_report;    /* set when a period's levels are ready */
 static uint8_t xtalk_report_on;
+/* Which output plays the test tone (commands "6r" / "6l"; plain "6" keeps it): 1 = right
+ * (R+ / R-), 0 = left (L+ / L-). The two mics measured are that speaker's system in dual
+ * ANC (dual_cfg): right = A (AIN0 ref, AIN1 err), left = B (AIN2 ref, AIN3 err). XTALK
+ * lines and "?" report them as <ref>,<err>. */
+static volatile uint8_t xtalk_spk = ANC_SPEAKER;
+static volatile uint8_t xtalk_restart;
+static uint8_t xtalk_mic[2] = { 0, 1 };   /* AIN numbers measured: [0] ref, [1] err */
+
+static const Dual_Cfg *xtalk_system(uint8_t spk)
+{
+  return (dual_cfg[0].spk == spk) ? &dual_cfg[0] : &dual_cfg[1];
+}
 
 /* Mic levels, updated every 100 ms: [0] = mic 1 (AIN0), [1] = mic 2 (AIN1), [2] = AIN2,
  * [3] = AIN3. Command "?" shows mic_meter[n].peak_pct. */
@@ -572,7 +638,7 @@ static void dual_meas_add(Dual_Meas *m, const Anc *a, const Dual_Cfg *c,
   if (a->phase == ANC_CALIBRATE || m->enabled != a->enabled)
   {
     /* Calibrating, or paused / resumed: start a fresh window. */
-    m->acc_ref = m->acc_err = m->acc_out = 0.0f;
+    m->acc_ref = m->acc_err = m->acc_out = m->acc_band = 0.0f;
     m->n = 0;
     m->enabled = a->enabled;
     return;
@@ -582,27 +648,174 @@ static void dual_meas_add(Dual_Meas *m, const Anc *a, const Dual_Cfg *c,
   m->acc_ref += r * r;
   m->acc_err += e * e;
   m->acc_out += anti * anti;
+  float eb = Anc_BqRun(&meas_bp_lp, &m->bp_lp, Anc_BqRun(&meas_bp_hp, &m->bp_hp, e));
+  m->acc_band += eb * eb;
   if (++m->n == ANC_MEAS_FRAMES)
   {
     m->ref_db = meas_db(m->acc_ref);
     m->err_db = meas_db(m->acc_err);
     m->out_db = meas_db(m->acc_out);
+    m->band_db = meas_db(m->acc_band);
     if (a->enabled && a->cal_ok)
     {
       m->err_on_db = m->err_db;
+      m->band_on_db = m->band_db;
       m->have_on = 1;
     }
     else
     {
       m->err_off_db = m->err_db;
+      m->band_off_db = m->band_db;
       m->have_off = 1;
     }
     if (m->have_on && m->have_off)
     {
       m->reduction_db = m->err_off_db - m->err_on_db;
+      m->band_reduction_db = m->band_off_db - m->band_on_db;
     }
-    m->acc_ref = m->acc_err = m->acc_out = 0.0f;
+    m->acc_ref = m->acc_err = m->acc_out = m->acc_band = 0.0f;
     m->n = 0;
+  }
+}
+
+/* Per-frame Anc_Process() cycles of the current block, per loop (for the TIME stream). */
+static uint32_t dual_dt[2][AUDIO_BLOCK_FRAMES];
+
+/* One block of dual-ANC loop i: Anc_Process() for each frame, anti-noise into
+ * dual_anti[i]. Runs on core 1 for loop A and on core 0 for loop B; the two touch only
+ * their own Anc, dual_anti row and dual_dt row, and only read rx. */
+static void IRAM_ATTR dual_run_block(uint32_t i, const uint32_t *rx)
+{
+  const Dual_Cfg *c = &dual_cfg[i];
+  const Dual_Cfg *o = &dual_cfg[1U - i];
+  Anc *a = &anc_dual[i];
+  uint32_t mx = 0, sum = 0;
+  for (uint32_t f = 0; f < AUDIO_BLOCK_FRAMES; f++)
+  {
+    /* As Audio_FromSai24 (24-bit data in the top bits), inline so this stays in IRAM. */
+    const uint32_t *fr = &rx[AUDIO_MICS * f];
+    float ref = (float)((int32_t)fr[c->ref] >> 8) * (1.0f / 8388608.0f);
+    float err = (float)((int32_t)fr[c->err] >> 8) * (1.0f / 8388608.0f);
+    float eo = (float)((int32_t)fr[o->err] >> 8) * (1.0f / 8388608.0f);
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    dual_anti[i][f] = Anc_Process(a, ref, err, eo);
+    uint32_t dt = esp_cpu_get_cycle_count() - t0;
+    dual_dt[i][f] = dt;
+    sum += dt;
+    if (dt > mx)
+    {
+      mx = dt;
+    }
+  }
+  if (mx > dual_cycles_max[i])
+  {
+    dual_cycles_max[i] = mx;
+  }
+  dual_cyc_sum[i] += sum;
+  dual_cyc_n[i] += AUDIO_BLOCK_FRAMES;
+}
+
+/* Loop B's task on core 0: one block per notification from audio_task. */
+static void dual_worker(void *arg)
+{
+  (void)arg;
+  while (1)
+  {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    dual_run_block(1, dual_worker_rx);
+    __atomic_store_n(&dual_worker_done, 1U, __ATOMIC_RELEASE);
+  }
+}
+
+/* Apply anc_cfg to a loop: all of it after Anc_Init, or only the live settings. The
+ * update phase staggers the loops' W updates when the interval is above 1. */
+static void anc_apply_cfg(Anc *a, uint32_t loop, uint8_t live_only)
+{
+  Anc_Config c = anc_cfg;
+  c.update_phase = loop ? c.update_interval / 2U : 0U;
+  if (live_only)
+  {
+    Anc_SetAdapt(a, &c);
+  }
+  else
+  {
+    Anc_Configure(a, 48000.0f, &c);
+  }
+}
+
+/* Dual ANC for one block, before the per-frame loop: B on core 0 and A here (core 1) in
+ * parallel, then the calibration sequencing. The per-frame loop only meters and outputs
+ * dual_anti. */
+static uint32_t dual_cfg_gen, single_cfg_gen;
+
+static void dual_process_block(const uint32_t *rx)
+{
+  if (anc_last_mode != 8 || anc_restart)
+  {
+    /* Entering dual ANC, or the recalibrate button: both loops from calibration. */
+    anc_restart = 0;
+    for (uint32_t i = 0; i < 2U; i++)
+    {
+      Anc_Init(&anc_dual[i], 48000.0f, ANC_PROBE_LEVEL);
+      anc_dual[i].continuous = 1;
+      anc_dual[i].cross = DUAL_CROSS_PATHS;   /* the baseline only (algo 0) */
+      anc_apply_cfg(&anc_dual[i], i, 0);
+      memset(&dual_meas[i], 0, sizeof(dual_meas[i]));
+    }
+    dual_enabled = 1;
+    dual_stage = DUAL_CAL_A;
+    anc_lp_applied_dual = UINT32_MAX;   /* Anc_Init cleared the low-pass */
+    dual_cfg_gen = anc_cfg_gen;
+  }
+  if (dual_cfg_gen != anc_cfg_gen)
+  {
+    dual_cfg_gen = anc_cfg_gen;
+    anc_apply_cfg(&anc_dual[0], 0, 1);
+    anc_apply_cfg(&anc_dual[1], 1, 1);
+  }
+  uint32_t lp_hz = anc_lp_hz;
+  if (lp_hz != anc_lp_applied_dual)
+  {
+    Anc_SetLowpass(&anc_dual[0], 48000.0f, (float)lp_hz);
+    Anc_SetLowpass(&anc_dual[1], 48000.0f, (float)lp_hz);
+    anc_lp_applied_dual = lp_hz;
+  }
+  /* A always runs (held silent while B calibrates); B starts once A is calibrated. */
+  uint8_t run_b = (dual_stage != DUAL_CAL_A);
+  if (run_b)
+  {
+    dual_worker_rx = rx;
+    __atomic_store_n(&dual_worker_done, 0U, __ATOMIC_RELEASE);
+    xTaskNotifyGive(dual_worker_handle);
+  }
+  else
+  {
+    memset(dual_anti[1], 0, sizeof(dual_anti[1]));
+    memset(dual_dt[1], 0, sizeof(dual_dt[1]));
+  }
+  dual_run_block(0, rx);
+  if (run_b)
+  {
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    while (!__atomic_load_n(&dual_worker_done, __ATOMIC_ACQUIRE))
+    {
+    }
+    uint32_t waited = esp_cpu_get_cycle_count() - t0;
+    if (waited > dual_worker_waits_max)
+    {
+      dual_worker_waits_max = waited;
+    }
+  }
+  if (dual_stage == DUAL_CAL_A && anc_dual[0].phase != ANC_CALIBRATE)
+  {
+    dual_stage = DUAL_CAL_B;
+    anc_dual[0].enabled = 0;   /* A silent while B learns its path */
+  }
+  else if (dual_stage == DUAL_CAL_B && anc_dual[1].phase != ANC_CALIBRATE)
+  {
+    dual_stage = DUAL_RUN;
+    anc_dual[0].enabled = dual_enabled;
+    anc_dual[1].enabled = dual_enabled;
   }
 }
 
@@ -677,6 +890,14 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
   uint8_t anc_pin = (gpio_get_level(PIN_ANC_BTN) == 0);
   uint8_t cal_pin = (gpio_get_level(PIN_CAL_BTN) == 0);
   uint32_t cmds = __atomic_exchange_n(&cmd_presses, 0U, __ATOMIC_ACQ_REL);
+
+  /* Dual ANC works a whole block at a time, split across the two cores. */
+  uint8_t dual_block_ran = 0;
+  if (audio_mode == 8 && app_state == APP_IDLE)
+  {
+    dual_process_block(rx);
+    dual_block_ran = 1;
+  }
 
   for (uint32_t f = 0; f < AUDIO_BLOCK_FRAMES; f++)
   {
@@ -848,12 +1069,26 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         anc_meas_have_on = anc_meas_have_off = 0;
         anc_reduction_db = anc_reduction_vs_ref_db = 0.0f;
         anc.continuous = anc_continuous;
+        anc_apply_cfg(&anc, 0, 0);
+        single_cfg_gen = anc_cfg_gen;
         Audio_ToneSet(&anc_noise, ANC_HZ, 48000.0f, ANC_NOISE_LEVEL);
+        anc_lp_applied_single = UINT32_MAX;   /* Anc_Init cleared the low-pass */
+      }
+      if (single_cfg_gen != anc_cfg_gen)
+      {
+        single_cfg_gen = anc_cfg_gen;
+        anc_apply_cfg(&anc, 0, 1);
+      }
+      uint32_t lp_hz = anc_lp_hz;
+      if (lp_hz != anc_lp_applied_single)
+      {
+        Anc_SetLowpass(&anc, 48000.0f, (float)lp_hz);
+        anc_lp_applied_single = lp_hz;
       }
       Anc_Phase phase_before = anc.phase;
       uint32_t t_anc = esp_cpu_get_cycle_count();
-      float anti = Anc_Process(&anc, (float)mic[0] * (1.0f / 8388608.0f),
-                               (float)mic[1] * (1.0f / 8388608.0f));
+      float anti = Anc_Process(&anc, (float)mic[ANC_REF_IN] * (1.0f / 8388608.0f),
+                               (float)mic[ANC_ERR_IN] * (1.0f / 8388608.0f), 0.0f);
       uint32_t dt = esp_cpu_get_cycle_count() - t_anc;
       anc_cycles_last = dt;
       volatile uint32_t *phase_max = (phase_before == ANC_CALIBRATE) ? &anc_cycles_max_cal
@@ -880,9 +1115,12 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       }
       else
       {
+        /* anc_meas_acc[0] = reference mic, [1] = error mic. */
+        static const uint32_t meas_in[2] = { ANC_REF_IN, ANC_ERR_IN };
         for (uint32_t ch = 0; ch < 2; ch++)
         {
-          float v = (float)(mic[ch] - mic_meter[ch].dc) * (1.0f / 8388608.0f);
+          uint32_t in = meas_in[ch];
+          float v = (float)(mic[in] - mic_meter[in].dc) * (1.0f / 8388608.0f);
           anc_meas_acc[ch] += v * v;
         }
         anc_meas_out_acc += anti * anti;
@@ -891,7 +1129,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
           float out_ms = 2.0f * anc_meas_out_acc / (float)ANC_MEAS_FRAMES;
           anc_out_db = (out_ms > 1e-14f) ? 10.0f * log10f(out_ms) : -140.0f;
           anc_clip_pct = 100.0f * (float)(anc.clip_count - anc_meas_clip0) / (float)ANC_MEAS_FRAMES;
-          float xf_ms = 2.0f * anc.xf_energy / (float)ANC_W_TAPS;
+          float xf_ms = 2.0f * anc.xf_energy / (float)anc.w_taps;
           anc_xf_db = (xf_ms > 1e-14f) ? 10.0f * log10f(xf_ms) : -140.0f;
           anc_xf_floor_db = 10.0f * log10f(2.0f * anc.xf_floor);
           anc_meas_out_acc = 0.0f;
@@ -930,7 +1168,8 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       /* Anti-noise on ANC_SPEAKER, the noise tone on the other output. The noise source
        * must be silent while the anti-noise speaker -> mic 2 path is learned. */
       out[ANC_SPEAKER] = (int32_t)(anti * 8388607.0f);
-      out[NOISE_SPEAKER] = (anc_play_noise && anc.phase != ANC_CALIBRATE) ? Audio_ToneNext(&anc_noise) : 0;
+      out[NOISE_SPEAKER] = (!SINGLE_ANC_ONLY && anc_play_noise && anc.phase != ANC_CALIBRATE)
+                           ? Audio_ToneNext(&anc_noise) : 0;
     }
     else if (audio_mode == 5)
     {
@@ -953,19 +1192,27 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     }
     else if (audio_mode == 6)
     {
-      if (anc_last_mode != 6)
+      if (anc_last_mode != 6 || xtalk_restart)
       {
+        xtalk_restart = 0;
+        const Dual_Cfg *sys = xtalk_system(xtalk_spk);
+        xtalk_mic[0] = sys->ref;
+        xtalk_mic[1] = sys->err;
+        for (uint32_t ch = 0; ch < 2; ch++)
+        {
+          xtalk_on_db[ch] = xtalk_off_db[ch] = xtalk_gain_db[ch] = 0.0f;
+        }
         Audio_ToneSet(&xtalk_tone, XTALK_HZ, 48000.0f, XTALK_LEVEL);
         Audio_ToneLevelInit(&xtalk_level[0], XTALK_HZ, 48000.0f);
         Audio_ToneLevelInit(&xtalk_level[1], XTALK_HZ, 48000.0f);
         xtalk_frames = 0;
         xtalk_on = 1;
       }
-      out[ANC_SPEAKER] = xtalk_on ? Audio_ToneNext(&xtalk_tone) : 0;
+      out[xtalk_spk ? 1U : 0U] = xtalk_on ? Audio_ToneNext(&xtalk_tone) : 0;
       if (xtalk_frames >= XTALK_SETTLE)
       {
-        Audio_ToneLevelAdd(&xtalk_level[0], mic[0]);
-        Audio_ToneLevelAdd(&xtalk_level[1], mic[1]);
+        Audio_ToneLevelAdd(&xtalk_level[0], mic[xtalk_mic[0]]);
+        Audio_ToneLevelAdd(&xtalk_level[1], mic[xtalk_mic[1]]);
       }
       if (++xtalk_frames == XTALK_FRAMES)
       {
@@ -983,59 +1230,27 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     }
     else if (audio_mode == 8)
     {
-      if (anc_last_mode != 8 || anc_restart)
+      /* Computed for the whole block in dual_process_block(); here only the timing,
+       * the level measurement and the output. */
+      if (dual_block_ran)
       {
-        /* Entering dual ANC, or the recalibrate button: both loops from calibration. */
-        anc_restart = 0;
+        uint32_t dt = (dual_dt[0][f] > dual_dt[1][f]) ? dual_dt[0][f] : dual_dt[1][f];
+        anc_cycles_last = dt;
+        if (dt > anc_cycles_max_on)
+        {
+          anc_cycles_max_on = dt;   /* the slower loop of the two, per frame */
+        }
+        anc_sum += dt;
+        anc_count++;
+        if (dt > anc_max)
+        {
+          anc_max = dt;
+        }
         for (uint32_t i = 0; i < 2U; i++)
         {
-          Anc_Init(&anc_dual[i], 48000.0f, ANC_PROBE_LEVEL);
-          anc_dual[i].continuous = 1;
-          memset(&dual_meas[i], 0, sizeof(dual_meas[i]));
+          dual_meas_add(&dual_meas[i], &anc_dual[i], &dual_cfg[i], mic, dual_anti[i][f]);
+          out[dual_cfg[i].spk] = (int32_t)(dual_anti[i][f] * 8388607.0f);
         }
-        dual_enabled = 1;
-        dual_stage = DUAL_CAL_A;
-      }
-      float anti[2] = { 0.0f, 0.0f };
-      uint32_t t_anc = esp_cpu_get_cycle_count();
-      /* A always runs (held silent while B calibrates); B starts once A is calibrated. */
-      for (uint32_t i = 0; i < 2U; i++)
-      {
-        if (i == 1U && dual_stage == DUAL_CAL_A)
-        {
-          break;
-        }
-        const Dual_Cfg *c = &dual_cfg[i];
-        anti[i] = Anc_Process(&anc_dual[i], (float)mic[c->ref] * (1.0f / 8388608.0f),
-                              (float)mic[c->err] * (1.0f / 8388608.0f));
-      }
-      uint32_t dt = esp_cpu_get_cycle_count() - t_anc;
-      anc_cycles_last = dt;
-      if (dt > anc_cycles_max_on)
-      {
-        anc_cycles_max_on = dt;   /* both loops together */
-      }
-      anc_sum += dt;
-      anc_count++;
-      if (dt > anc_max)
-      {
-        anc_max = dt;
-      }
-      if (dual_stage == DUAL_CAL_A && anc_dual[0].phase != ANC_CALIBRATE)
-      {
-        dual_stage = DUAL_CAL_B;
-        anc_dual[0].enabled = 0;   /* A silent while B learns its path */
-      }
-      else if (dual_stage == DUAL_CAL_B && anc_dual[1].phase != ANC_CALIBRATE)
-      {
-        dual_stage = DUAL_RUN;
-        anc_dual[0].enabled = dual_enabled;
-        anc_dual[1].enabled = dual_enabled;
-      }
-      for (uint32_t i = 0; i < 2U; i++)
-      {
-        dual_meas_add(&dual_meas[i], &anc_dual[i], &dual_cfg[i], mic, anti[i]);
-        out[dual_cfg[i].spk] = (int32_t)(anti[i] * 8388607.0f);
       }
     }
     /* audio_mode 7 (four-mic monitor): the speakers stay silent (out = 0); the levels
@@ -1143,7 +1358,7 @@ static void print_help(void)
   ESP_LOGI(TAG, "  0..8   audio_mode: 0 song, 1 mic passthrough, 2 silence, 3 tone,");
   ESP_LOGI(TAG, "         4 ANC demo (recalibrates), 5 speaker ID test, 6 crosstalk test,");
   ESP_LOGI(TAG, "         7 four-mic level monitor (AIN0-AIN3),");
-  ESP_LOGI(TAG, "         8 dual ANC: A = AIN0/AIN1 -> L, B = AIN2/AIN3 -> R (recalibrates)");
+  ESP_LOGI(TAG, "         8 dual ANC: A = AIN0/AIN1 -> R, B = AIN2/AIN3 -> L (recalibrates)");
   ESP_LOGI(TAG, "  s0..s3 stream_mode: 0 off, 1 MIC levels, 2 FFT, 3 LVL+FFT (tools/*.py)");
   ESP_LOGI(TAG, "  b      B1 / BOOT button: tone on/off (3), ANC pause (4), else record");
   ESP_LOGI(TAG, "  r      record 10 s (both mics), then play back");
@@ -1153,6 +1368,12 @@ static void print_help(void)
   ESP_LOGI(TAG, "  n      ANC demo: noise tone on the other output (%s) on/off",
            NOISE_SPEAKER ? "R+/R-" : "L+/L-");
   ESP_LOGI(TAG, "  c      ANC demo: continuous / alternating 3 s off-on (next calibration)");
+  ESP_LOGI(TAG, "  6r/6l  crosstalk test on the right (system A) / left (system B) speaker");
+  ESP_LOGI(TAG, "  lp N   ANC only below N Hz (now %lu; 0 = full band), takes effect at once",
+           (unsigned long)anc_lp_hz);
+  ESP_LOGI(TAG, "  algo N ANC algorithm: 0 original FxLMS, 1 snore (default %u); then cal", ANC_ALGO);
+  ESP_LOGI(TAG, "  set K V  one ANC setting (cfg lists them; e.g. set stride 1, set gate 0)");
+  ESP_LOGI(TAG, "  cfg    show the ANC settings;  path  speaker -> error mic response, 20 Hz-1 kHz");
   ESP_LOGI(TAG, "  split  record test: mic 1 first half, mic 2 second half");
   ESP_LOGI(TAG, "  ?      status");
 }
@@ -1167,8 +1388,8 @@ static const char *anc_phase_name(void)
 
 static const char *dual_state_name(void)
 {
-  if (dual_stage == DUAL_CAL_A) return "dual: calibrating A (L speaker)";
-  if (dual_stage == DUAL_CAL_B) return "dual: calibrating B (R speaker)";
+  if (dual_stage == DUAL_CAL_A) return "dual: calibrating A (R speaker)";
+  if (dual_stage == DUAL_CAL_B) return "dual: calibrating B (L speaker)";
   if (!dual_enabled) return "dual: paused";
   if (anc_dual[0].cal_ok && anc_dual[1].cal_ok) return "dual: ON (A and B)";
   if (anc_dual[0].cal_ok) return "dual: ON (A only; B kept off, cal SNR too low)";
@@ -1197,6 +1418,82 @@ static float meter_db(uint32_t ch)
   return (p > 0U) ? 20.0f * log10f((float)p / 8388608.0f) : -140.0f;
 }
 
+static void print_anc_cfg(void)
+{
+  const Anc_Config *c = &anc_cfg;
+  if (c->algo == 0U)
+  {
+    ESP_LOGI(TAG, "ANC algorithm 0 (original FxLMS: W 64 taps, DC 0.995, leak 2e-5, white-noise cal)");
+    return;
+  }
+  ESP_LOGI(TAG, "ANC algorithm 1 (snore): taps %lu stride %lu (%.1f ms), dc %.4f (%.1f Hz), "
+                "wlp %.0f Hz, mu %.4g, leak %.3g, upd %lu, calmode %lu, gate %u (+%.0f/+%.0f dB, "
+                "fade %.1f s), ramp %.3f s, snrmin %.1f, residmax %.1f, S taps %u",
+           (unsigned long)c->w_taps, (unsigned long)c->w_stride,
+           (double)((c->w_taps - 1U) * c->w_stride) * 1000.0 / 48000.0,
+           c->dc_pole, (1.0f - c->dc_pole) * 48000.0f / (2.0f * 3.14159265f), c->err_weight_hz,
+           c->mu_w, c->leak, (unsigned long)c->update_interval, (unsigned long)c->cal_mode, c->gate,
+           c->gate_on_db, c->gate_off_db, c->gate_fade_s, c->ramp_s, c->min_band_snr_db,
+           c->max_band_resid_db, ANC_S_TAPS);
+}
+
+/* One loop's diagnostics since the previous "?" (statistics restart each time). */
+static void print_loop_diag(const char *name, Anc *a, uint32_t loop)
+{
+  (void)loop;
+  Anc_Stats st;
+  Anc_TakeStats(a, &st);
+  float n = (float)(st.n ? st.n : 1U);
+#define DBMS(x) (((x) / n > 1e-14f) ? 10.0f * log10f(2.0f * (x) / n) : -140.0f)
+  ESP_LOGI(TAG, "%s diag: cal %s, delay %lu, SNR %.1f (band %.1f) dB, resid %.1f (band %.1f) dB, "
+                "resets %lu",
+           name, a->cal_ok ? "ok" : "FAILED", (unsigned long)anc_path_delay(a), a->cal_snr_db,
+           a->cal_snr_band_db, a->cal_residual_db, a->val_resid_band_db, (unsigned long)a->resets);
+  ESP_LOGI(TAG, "%s diag: ref %.1f, err %.1f, err weighted %.1f, xf %.1f, out rms %.1f peak %.1f dBFS, "
+                "W norm %.3f, adapting %.0f%%%s, gate %s, out gain %.2f, upd every %lu, clip %.2f%%",
+           name, DBMS(st.ref2), DBMS(st.err2), DBMS(st.errw2), DBMS(st.xf2), DBMS(st.out2),
+           (st.out_peak > 0.0f) ? 20.0f * log10f(st.out_peak) : -140.0f, Anc_WNorm(a),
+           100.0f * (float)st.adapt_n / n, a->enabled ? "" : " (paused)",
+           a->gate ? (a->gate_present ? "noise" : "quiet") : "off", a->out_gain,
+           (unsigned long)a->upd_interval, 100.0f * (float)st.clip_n / n);
+#undef DBMS
+}
+
+/* Extra calibration results of the snore algorithm (log only). */
+static void print_cal_detail(const char *name, const Anc *a)
+{
+  if (a->algo == 0U)
+  {
+    return;
+  }
+  if (a->cal_mode)
+  {
+    ESP_LOGI(TAG, "%s cal detail: SNR 50-500 Hz %.1f dB (need %.1f), validation residual %.1f dB, "
+                  "50-500 Hz %.1f dB (allowed %.1f) -> %s",
+             name, a->cal_snr_band_db, a->min_band_snr_db, a->val_resid_db, a->val_resid_band_db,
+             a->max_band_resid_db, a->cal_ok ? "trusted" : "NOT trusted, ANC off");
+  }
+  ESP_LOGI(TAG, "%s cal detail: gate background %.1f dBFS, step floor %.1f dB (type \"path\" for the "
+                "path response)",
+           name, 10.0f * log10f(2.0f * a->gate_bg + 1e-20f), 10.0f * log10f(2.0f * a->xf_floor + 1e-20f));
+}
+
+static const float path_hz[] = { 20, 50, 100, 200, 300, 500, 800, 1000 };
+
+static void print_path(const char *name, const Anc *a)
+{
+  char buf[200];
+  size_t n = 0;
+  for (uint32_t k = 0; k < sizeof(path_hz) / sizeof(path_hz[0]); k++)
+  {
+    float mag, ph;
+    Anc_PathResponse(a, 48000.0f, path_hz[k], &mag, &ph);
+    n += (size_t)snprintf(&buf[n], sizeof(buf) - n, " %.0f:%.1f/%.0f", path_hz[k], mag, ph);
+    if (n >= sizeof(buf)) break;
+  }
+  ESP_LOGI(TAG, "%s path (Hz:dB/deg):%s", name, buf);
+}
+
 static void print_status(void)
 {
   static const char *const states[] = { "idle", "recording", "playing" };
@@ -1209,14 +1506,30 @@ static void print_status(void)
            (unsigned long)(AUDIO_BLOCK_FRAMES * AUDIO_FRAME_CYCLES), (unsigned long)audio_overruns,
            (unsigned long)audio_tx_underruns, (unsigned long)audio_rx_overruns,
            (unsigned long)audio_sai_errors);
+  if (audio_mode == 4 || audio_mode == 8)
+  {
+    if (anc_lp_hz == 0U)
+    {
+      ESP_LOGI(TAG, "ANC frequency limit: off (full band)");
+    }
+    else
+    {
+      ESP_LOGI(TAG, "ANC frequency limit: below %lu Hz", (unsigned long)anc_lp_hz);
+    }
+  }
+  if (audio_mode == 4 || audio_mode == 8)
+  {
+    print_anc_cfg();
+  }
   if (audio_mode == 4)
   {
+    print_loop_diag("ANC", &anc, 0U);
     ESP_LOGI(TAG, "ANC: %s, %s, noise tone %s, cal SNR %.1f dB, residual %.1f dB",
              anc_phase_name(), anc.continuous ? "continuous" : "alternating",
              anc_play_noise ? "on" : "off", anc.cal_snr_db, anc.cal_residual_db);
-    ESP_LOGI(TAG, "ANC: mic1 %.1f mic2 %.1f dBFS, mic2 on %.1f / paused %.1f, reduction %.1f dB "
-                  "(vs ref %.1f)",
-             anc_mic1_db, anc_mic2_db, anc_mic2_on_db, anc_mic2_off_db, anc_reduction_db,
+    ESP_LOGI(TAG, "ANC: ref AIN%u %.1f, err AIN%u %.1f dBFS, err on %.1f / paused %.1f, "
+                  "reduction %.1f dB (vs ref %.1f)",
+             ANC_REF_IN, anc_mic1_db, ANC_ERR_IN, anc_mic2_db, anc_mic2_on_db, anc_mic2_off_db, anc_reduction_db,
              anc_reduction_vs_ref_db);
     ESP_LOGI(TAG, "ANC: anti-noise %.1f dBFS, clipping %.1f%%, xf %.1f / floor %.1f dB, resets %lu, "
                   "cycles max cal %lu off %lu on %lu",
@@ -1226,19 +1539,32 @@ static void print_status(void)
   }
   if (audio_mode == 8)
   {
-    ESP_LOGI(TAG, "%s, Anc_Process for both: max %lu cycles per frame (budget %lu)",
-             dual_state_name(), (unsigned long)anc_cycles_max_on, (unsigned long)AUDIO_FRAME_CYCLES);
+    ESP_LOGI(TAG, "%s, cross paths %s. Anc_Process max cycles per frame (budget %lu each): "
+                  "A (core 1) %lu, B (core 0) %lu; longest wait for core 0 %lu",
+             dual_state_name(), DUAL_CROSS_PATHS ? "on" : "off", (unsigned long)AUDIO_FRAME_CYCLES,
+             (unsigned long)dual_cycles_max[0], (unsigned long)dual_cycles_max[1],
+             (unsigned long)dual_worker_waits_max);
     for (uint32_t i = 0; i < 2U; i++)
     {
       const Dual_Cfg *c = &dual_cfg[i];
       const Anc *a = &anc_dual[i];
       const Dual_Meas *m = &dual_meas[i];
-      ESP_LOGI(TAG, "ANC %s (ref AIN%u, err AIN%u, %s): cal SNR %.1f dB%s, delay %lu samples, resets %lu",
+      ESP_LOGI(TAG, "ANC %s (ref AIN%u, err AIN%u, %s): cal SNR %.1f dB%s, delay %lu samples, "
+                    "cross path to AIN%u %.1f dB, resets %lu",
                c->name, c->ref, c->err, c->spk ? "R" : "L", a->cal_snr_db, a->cal_ok ? "" : " (kept off)",
-               (unsigned long)anc_path_delay(a), (unsigned long)a->resets);
+               (unsigned long)anc_path_delay(a), dual_cfg[1U - i].err, a->cross_db,
+               (unsigned long)a->resets);
       ESP_LOGI(TAG, "ANC %s: ref %.1f err %.1f dBFS, err on %.1f / paused %.1f, reduction %.1f dB, "
                     "anti-noise %.1f dBFS",
                c->name, m->ref_db, m->err_db, m->err_on_db, m->err_off_db, m->reduction_db, m->out_db);
+      ESP_LOGI(TAG, "ANC %s: error mic 50-500 Hz on %.1f / paused %.1f dBFS, band reduction %.1f dB",
+               c->name, m->band_on_db, m->band_off_db, m->band_reduction_db);
+      uint32_t cn = dual_cyc_n[i], cs = dual_cyc_sum[i];
+      dual_cyc_n[i] = 0;
+      dual_cyc_sum[i] = 0;
+      ESP_LOGI(TAG, "ANC %s: Anc_Process avg %lu cycles per frame since the last \"?\" (max %lu)",
+               c->name, (unsigned long)(cn ? cs / cn : 0U), (unsigned long)dual_cycles_max[i]);
+      print_loop_diag(c->name, &anc_dual[i], i);
     }
   }
   if (audio_mode == 7)
@@ -1248,9 +1574,85 @@ static void print_status(void)
   }
   if (audio_mode == 6)
   {
-    ESP_LOGI(TAG, "XTALK: the anti-noise speaker lifts mic1 by %.1f dB, mic2 by %.1f dB at %.0f Hz",
-             xtalk_gain_db[0], xtalk_gain_db[1], XTALK_HZ);
+    ESP_LOGI(TAG, "XTALK: the %s speaker (system %s) lifts its ref AIN%u by %.1f dB, its error "
+                  "mic AIN%u by %.1f dB at %.0f Hz",
+             xtalk_spk ? "R+/R-" : "L+/L-", xtalk_system(xtalk_spk)->name, xtalk_mic[0],
+             xtalk_gain_db[0], xtalk_mic[1], xtalk_gain_db[1], XTALK_HZ);
   }
+}
+
+/* "set <name> <value>": one Anc_Config setting. Live ones apply at once, the rest at
+ * the next calibration. Settings only take effect with algo 1 (snore). */
+static void handle_set(const char *arg)
+{
+  static const struct { const char *name; uint8_t is_float; uint8_t live; float lo, hi; } keys[] = {
+    { "taps",     0, 0, 4,      ANC_W_TAPS_MAX },
+    { "stride",   0, 0, 1,      ANC_STRIDE_MAX },
+    { "dc",       1, 0, 0.9f,   0.99999f },
+    { "wlp",      1, 0, 0,      20000 },
+    { "mu",       1, 1, 0,      0.1f },
+    { "leak",     1, 1, 0,      0.01f },
+    { "upd",      0, 1, 1,      16 },
+    { "calmode",  0, 0, 0,      1 },
+    { "snrmin",   1, 0, -60,    60 },
+    { "residmax", 1, 0, -60,    60 },
+    { "gate",     0, 1, 0,      1 },
+    { "gateon",   1, 0, 0,      40 },
+    { "gateoff",  1, 0, 0,      40 },
+    { "fade",     1, 0, 0,      60 },
+    { "ramp",     1, 0, 0,      1 },
+  };
+  char name[12];
+  uint32_t i = 0;
+  while (arg[i] != ' ' && arg[i] != '\0' && i < sizeof(name) - 1U)
+  {
+    name[i] = arg[i];
+    i++;
+  }
+  name[i] = '\0';
+  const char *val = (arg[i] == ' ') ? &arg[i + 1U] : NULL;
+  uint32_t k;
+  for (k = 0; k < sizeof(keys) / sizeof(keys[0]); k++)
+  {
+    if (strcmp(name, keys[k].name) == 0) break;
+  }
+  char *end = NULL;
+  float v = (val != NULL) ? strtof(val, &end) : 0.0f;
+  if (k == sizeof(keys) / sizeof(keys[0]) || val == NULL || end == val || *end != '\0'
+      || !(v >= keys[k].lo && v <= keys[k].hi))
+  {
+    ESP_LOGW(TAG, "set: taps 4..%u (x4), stride 1..%u, dc 0.9..0.99999, wlp Hz (0 off), mu, leak, "
+                  "upd 1..16, calmode 0|1, snrmin dB, residmax dB, gate 0|1, gateon dB, gateoff dB, "
+                  "fade s, ramp s", ANC_W_TAPS_MAX, ANC_STRIDE_MAX);
+    return;
+  }
+  Anc_Config *c = &anc_cfg;
+  uint32_t u = (uint32_t)lroundf(v);
+  switch (k)
+  {
+    case 0:  c->w_taps = u & ~3U; break;
+    case 1:  c->w_stride = u; break;
+    case 2:  c->dc_pole = v; break;
+    case 3:  c->err_weight_hz = v; break;
+    case 4:  c->mu_w = v; break;
+    case 5:  c->leak = v; break;
+    case 6:  c->update_interval = u; break;
+    case 7:  c->cal_mode = (uint8_t)u; break;
+    case 8:  c->min_band_snr_db = v; break;
+    case 9:  c->max_band_resid_db = v; break;
+    case 10: c->gate = (uint8_t)u; break;
+    case 11: c->gate_on_db = v; break;
+    case 12: c->gate_off_db = v; break;
+    case 13: c->gate_fade_s = v; break;
+    default: c->ramp_s = v; break;
+  }
+  if (c->w_taps * c->w_stride > ANC_XH)
+  {
+    ESP_LOGW(TAG, "taps x stride is over %u: taps will be cut to fit", ANC_XH);
+  }
+  anc_cfg_gen++;
+  ESP_LOGI(TAG, "%s = %g%s%s", keys[k].name, (double)v, keys[k].live ? " (now)" : " (at the next cal)",
+           c->algo ? "" : "; note: algo 0 ignores it (type algo 1)");
 }
 
 static void handle_command(const char *line)
@@ -1259,7 +1661,21 @@ static void handle_command(const char *line)
   {
     line++;
   }
-  if (line[0] >= '0' && line[0] <= '8' && line[1] == '\0')
+  if (line[0] == '6' && (line[1] == 'l' || line[1] == 'r') && line[2] == '\0')
+  {
+    xtalk_spk = (line[1] == 'r') ? 1U : 0U;
+    xtalk_restart = 1;
+    audio_mode = 6;
+    const Dual_Cfg *sys = xtalk_system(xtalk_spk);
+    ESP_LOGI(TAG, "crosstalk test: %.0f Hz on the %s speaker (system %s), 2 s on / 2 s off; "
+                  "XTALK lines = ref AIN%u, error mic AIN%u",
+             XTALK_HZ, xtalk_spk ? "R+/R-" : "L+/L-", sys->name, sys->ref, sys->err);
+  }
+  else if (SINGLE_ANC_ONLY && strcmp(line, "8") == 0)
+  {
+    ESP_LOGI(TAG, "dual ANC is disabled (SINGLE_ANC_ONLY in main.c); staying in mode %u", audio_mode);
+  }
+  else if (line[0] >= '0' && line[0] <= '8' && line[1] == '\0')
   {
     audio_mode = (uint8_t)(line[0] - '0');
     if (audio_mode == 4 || audio_mode == 8)
@@ -1297,11 +1713,73 @@ static void handle_command(const char *line)
   {
     __atomic_or_fetch(&cmd_presses, CMD_CAL, __ATOMIC_ACQ_REL);
   }
+  else if (SINGLE_ANC_ONLY && strcmp(line, "n") == 0)
+  {
+    ESP_LOGI(TAG, "noise tone is disabled (SINGLE_ANC_ONLY in main.c): %s stays silent",
+             NOISE_SPEAKER ? "R+/R-" : "L+/L-");
+  }
   else if (strcmp(line, "n") == 0)
   {
     anc_play_noise = !anc_play_noise;
     ESP_LOGI(TAG, "ANC noise tone on %s: %s", NOISE_SPEAKER ? "R+/R-" : "L+/L-",
              anc_play_noise ? "on" : "off");
+  }
+  else if (line[0] == 'l' && line[1] == 'p' && (line[2] == '\0' || line[2] == ' '))
+  {
+    if (line[2] == ' ')
+    {
+      char *end;
+      long hz = strtol(&line[3], &end, 10);
+      if (end == &line[3] || *end != '\0' || hz < 0 || hz > 20000)
+      {
+        ESP_LOGW(TAG, "lp: give a cutoff in Hz, e.g. \"lp 800\" (0 = no limit)");
+        return;
+      }
+      anc_lp_hz = (uint32_t)hz;
+    }
+    if (anc_lp_hz == 0U)
+    {
+      ESP_LOGI(TAG, "ANC frequency limit: off (full band)");
+    }
+    else
+    {
+      ESP_LOGI(TAG, "ANC frequency limit: below %lu Hz (-3 dB there, -12 dB/octave above)",
+               (unsigned long)anc_lp_hz);
+    }
+  }
+  else if (strcmp(line, "cfg") == 0)
+  {
+    print_anc_cfg();
+  }
+  else if (strcmp(line, "path") == 0)
+  {
+    if (audio_mode == 8)
+    {
+      print_path(dual_cfg[0].name, &anc_dual[0]);
+      print_path(dual_cfg[1].name, &anc_dual[1]);
+    }
+    else
+    {
+      print_path("ANC", &anc);
+    }
+  }
+  else if (strncmp(line, "algo", 4) == 0 && (line[4] == ' ' || line[4] == '\0'))
+  {
+    if (line[4] == ' ' && (line[5] == '0' || line[5] == '1') && line[6] == '\0')
+    {
+      Anc_DefaultConfig(&anc_cfg, (uint8_t)(line[5] - '0'));
+      anc_cfg_gen++;
+      ESP_LOGI(TAG, "ANC algorithm %c loaded with its defaults; type cal to recalibrate with it", line[5]);
+    }
+    else
+    {
+      ESP_LOGW(TAG, "algo: \"algo 0\" (original) or \"algo 1\" (snore)");
+    }
+    print_anc_cfg();
+  }
+  else if (strncmp(line, "set ", 4) == 0)
+  {
+    handle_set(&line[4]);
   }
   else if (strcmp(line, "c") == 0)
   {
@@ -1345,6 +1823,10 @@ static size_t format_int(uint8_t *buf, int32_t v)
 
 void app_main(void)
 {
+  /* Before the audio task starts. */
+  Anc_DefaultConfig(&anc_cfg, ANC_ALGO);
+  Anc_BqDesign(&meas_bp_hp, 48000.0f, 50.0f, 1);
+  Anc_BqDesign(&meas_bp_lp, 48000.0f, 500.0f, 0);
   gpio_reset_pin(PIN_LED);
   gpio_set_direction(PIN_LED, GPIO_MODE_OUTPUT);
   gpio_set_level(PIN_LED, LED_OFF);
@@ -1446,6 +1928,8 @@ void app_main(void)
   ESP_ERROR_CHECK(i2s_channel_disable(i2s_tx));
   vTaskDelay(pdMS_TO_TICKS(2));
   i2s_start();
+  xTaskCreatePinnedToCore(dual_worker, "anc_b", 4096, NULL, AUDIO_TASK_PRIO, &dual_worker_handle,
+                          DUAL_WORKER_CORE);
   xTaskCreatePinnedToCore(audio_task, "audio", 4096, NULL, AUDIO_TASK_PRIO, NULL, AUDIO_TASK_CORE);
 
   ESP_LOGI(TAG, "Running. audio_mode %u, stream_mode %u. Type help for commands.",
@@ -1519,7 +2003,8 @@ void app_main(void)
       ESP_LOGI(TAG, "ANC: %s", anc_state);
     }
 
-    /* Crosstalk test results: "XTALK,<on|off>,<mic1>,<mic2>" in tenths of a dB. */
+    /* Crosstalk test results: "XTALK,<on|off>,<ref>,<err>" in tenths of a dB (the mics of
+     * the speaker's system, see xtalk_spk). */
     if (xtalk_report)
     {
       volatile float *src = xtalk_report_on ? xtalk_on_db : xtalk_off_db;
@@ -1607,11 +2092,12 @@ void app_main(void)
       {
         anc.report = 0;
         uint32_t d = anc_path_delay(&anc);
-        ESP_LOGI(TAG, "ANC calibrated: SNR %.1f dB, residual %.1f dB, %s. Speaker (%s) -> mic 2 "
-                      "delay %lu samples (%.2f ms; the model covers %u)",
+        ESP_LOGI(TAG, "ANC calibrated: SNR %.1f dB, residual %.1f dB, %s. Speaker (%s) -> error mic "
+                      "AIN%u (ref AIN%u) delay %lu samples (%.2f ms; the model covers %u)",
                  anc.cal_snr_db, anc.cal_residual_db, anc.cal_ok ? "ANC on" : "ANC KEPT OFF",
-                 ANC_SPEAKER ? "R+/R-" : "L+/L-",
+                 ANC_SPEAKER ? "R+/R-" : "L+/L-", ANC_ERR_IN, ANC_REF_IN,
                  (unsigned long)d, (double)d * 1000.0 / 48000.0, ANC_S_TAPS);
+        print_cal_detail("ANC", &anc);
       }
     }
 
@@ -1633,6 +2119,13 @@ void app_main(void)
                  c->name, a->cal_snr_db, a->cal_residual_db, a->cal_ok ? "on" : "KEPT OFF",
                  c->spk ? "R+/R-" : "L+/L-", c->err, (unsigned long)d, (double)d * 1000.0 / 48000.0,
                  ANC_S_TAPS);
+        print_cal_detail(c->name, a);
+        if (a->cross)
+        {
+          ESP_LOGI(TAG, "ANC %s cross path: speaker (%s) -> AIN%u (the other loop's error mic) "
+                        "%.1f dB vs its own error mic",
+                   c->name, c->spk ? "R+/R-" : "L+/L-", dual_cfg[1U - i].err, a->cross_db);
+        }
       }
       else if (stream_mode == 0)
       {

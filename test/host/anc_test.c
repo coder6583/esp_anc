@@ -82,7 +82,7 @@ static void run(const Room *r, float seconds, uint8_t continuous)
   for (int n = 0; n < (int)(seconds * FS); n++)
   {
     uint8_t was_cal = (anc.phase == ANC_CALIBRATE);
-    float anti = Anc_Process(&anc, ref, err);
+    float anti = Anc_Process(&anc, ref, err, 0.0f);
     if (anc.phase != ANC_CALIBRATE && fabsf(anti) > max_anti) max_anti = fabsf(anti);
     /* The noise source is silent during calibration, as the firmware does. */
     if (anc.phase != ANC_CALIBRATE && quiet_end < 0) quiet_end = n + (int)(quiet_s * FS);

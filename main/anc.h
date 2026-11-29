@@ -32,11 +32,26 @@
 
 /* Both lengths must be multiples of 4. The cost per sample is about W + S + W
  * multiply-adds while ANC is on, run in the audio interrupt. */
-#define ANC_W_TAPS 64U    /* adaptive filter length (1.3 ms at 48 kHz) */
+#define ANC_W_TAPS 64U    /* baseline (algo 0) adaptive filter length (1.3 ms at 48 kHz) */
+#ifndef ANC_S_TAPS
 #define ANC_S_TAPS 128U   /* secondary path model length (2.7 ms at 48 kHz; the path is
-                           * ~0.33 ms of buffers + codec filters + air) */
+                           * ~0.33 ms of buffers + codec filters + air). Must cover the
+                           * delay plus the speaker's low-frequency ringing: check the
+                           * validation residual in 50-500 Hz ("path" command) */
+#endif
 #define ANC_F_TAPS 64U    /* feedback (anti-noise -> reference mic) model length, placed
                            * around the secondary path delay found during calibration */
+
+/* Snore algorithm (algo 1): frequency-weighted, dilated, leaky, normalized FxLMS.
+ * W has w_taps coefficients spaced w_stride samples apart: y = sum W[k] x[n - D k].
+ * ANC_XH is the (power of two) history length; it must hold w_taps * w_stride samples
+ * and ANC_S_TAPS. Raise it together with the maxima below. */
+#define ANC_W_TAPS_MAX   128U
+#define ANC_STRIDE_MAX   8U
+#define ANC_XH           1024U
+_Static_assert((ANC_XH & (ANC_XH - 1U)) == 0U, "ANC_XH must be a power of two");
+_Static_assert(ANC_W_TAPS_MAX * ANC_STRIDE_MAX <= ANC_XH, "ANC_XH too short for W");
+_Static_assert(ANC_S_TAPS <= ANC_XH, "ANC_XH too short for S_hat");
 
 typedef enum
 {
@@ -44,6 +59,46 @@ typedef enum
   ANC_OFF,
   ANC_ON
 } Anc_Phase;
+
+/* Biquad coefficients (normalized, a0 = 1) and state (transposed direct form II). */
+typedef struct { float b0, b1, b2, a1, a2; } Anc_Bq;
+typedef struct { float z1, z2; } Anc_BqState;
+
+/* Algorithm settings, applied with Anc_Configure() after Anc_Init(). Every snore
+ * feature can be turned off on its own (the "off" value is given), so their effects can
+ * be measured one at a time. algo 0 ignores everything except algo. */
+typedef struct
+{
+  uint8_t  algo;             /* 0 = original FxLMS (baseline), 1 = snore algorithm */
+  uint32_t w_taps;           /* W length, multiple of 4, <= ANC_W_TAPS_MAX (baseline 64) */
+  uint32_t w_stride;         /* W tap spacing D, 1..ANC_STRIDE_MAX (off = 1) */
+  float    dc_pole;          /* mic DC blocker pole (baseline 0.995 = 38 Hz; 0.9995 = 3.8 Hz) */
+  float    err_weight_hz;    /* error / filtered-x weighting low-pass, Hz (off = 0) */
+  float    mu_w;             /* W step (normalized) */
+  float    leak;             /* W leakage per sample (baseline 2e-5) */
+  uint32_t update_interval;  /* W update every N samples, 1..16. A multiple of w_stride
+                                computes the filtered reference only every w_stride
+                                samples (sparse mode): far less CPU */
+  uint32_t update_phase;     /* which sample of the N (stagger the two loops) */
+  uint8_t  cal_mode;         /* 0 = baseline (3 s white noise); 1 = 6 s low-frequency-
+                                weighted noise + 2 s validation */
+  float    min_band_snr_db;  /* cal_mode 1: calibration SNR needed in 50-500 Hz */
+  float    max_band_resid_db; /* cal_mode 1: validation residual allowed in 50-500 Hz */
+  uint8_t  gate;             /* 1 = adapt only while the reference hears noise (off = 0) */
+  float    gate_on_db;       /* reference band power above calibration background: start */
+  float    gate_off_db;      /* ... and stop (hysteresis) */
+  float    gate_fade_s;      /* silence longer than this fades the anti-noise out */
+  float    ramp_s;           /* anti-noise fade in / out time (pause, gate); 0 = instant */
+} Anc_Config;
+
+/* Statistics since the last Anc_TakeStats() (sums over n samples; diagnostics). */
+typedef struct
+{
+  uint32_t n;
+  uint32_t adapt_n;          /* samples on which W adaptation was allowed */
+  uint32_t clip_n;
+  float    ref2, err2, errw2, xf2, out2, out_peak;
+} Anc_Stats;
 
 typedef struct
 {
@@ -64,12 +119,25 @@ typedef struct
   uint32_t measure_len;   /* level measurement at the end of each period, samples */
 
   /* Filters. */
-  float w[ANC_W_TAPS];
+  float w[ANC_W_TAPS_MAX];            /* algo 0 uses the first ANC_W_TAPS */
   float s_hat[ANC_S_TAPS];
   float f_hat[ANC_F_TAPS];            /* anti-noise -> reference mic leakage, delays
                                          f_offset .. f_offset + ANC_F_TAPS - 1 */
   uint32_t f_offset;
   uint8_t  neutralize;                /* 1 = subtract the predicted leakage from the reference */
+  /* Cross path (two loops side by side, set before calibration): also learn this
+   * speaker -> the other loop's error mic, and adapt W to quiet both error mics. */
+  uint8_t  cross;
+  float    s_cross[ANC_S_TAPS];
+  float    xc_hist[2U * ANC_W_TAPS];  /* reference filtered through s_cross */
+  uint32_t ci;
+  float    xc_energy;                 /* sum of xc^2 over the W window (running) */
+  float    eo_x1, eo_y1;              /* DC blocker of the other error mic */
+  float    cross_db;                  /* s_cross energy vs s_hat energy (calibration), dB */
+  /* Reference low-pass (Anc_SetLowpass): limits the ANC to frequencies below lp_hz. */
+  uint8_t  lp_on;
+  float    lp_hz;
+  float    lp_b0, lp_b1, lp_b2, lp_a1, lp_a2, lp_z1, lp_z2;
 
   /* Histories, newest first, stored twice so a window never wraps. */
   float    x_hist[2U * ANC_S_TAPS];   /* reference */
@@ -116,13 +184,97 @@ typedef struct
   uint32_t clip_count;    /* anti-noise samples that hit max_out (running total) */
   uint8_t  report;        /* set when a period's level has just been measured */
   Anc_Phase report_phase; /* which period that was (ANC_CALIBRATE, ANC_OFF or ANC_ON) */
+
+  /* ---- Snore algorithm (algo 1) ---- */
+  uint8_t  algo;
+  uint32_t w_taps, w_stride;
+  float    dc_pole;
+  uint8_t  wt_on;                     /* error / filtered-x weighting */
+  Anc_Bq   wt;                        /* the weighting low-pass (shared coefficients) */
+  Anc_BqState wt_e, wt_xf;            /* ... its two independent states */
+  float    xh[2U * ANC_XH];           /* reference history (doubled), newest first */
+  float    fh[2U * ANC_XH];           /* weighted filtered-x history (doubled) */
+  uint32_t xhi, fhi;
+  float    fe[ANC_STRIDE_MAX];        /* filtered-x energy over the dilated taps, one per
+                                         tap phase (sample index mod w_stride) */
+  uint32_t ph;                        /* current tap phase */
+  uint32_t fe_recalc;                 /* countdown to recomputing one phase's energy */
+  uint32_t upd_interval, upd_count;
+  float    leak_eff;                  /* leakage per update (from leak and the interval) */
+  /* Sparse updates (update interval a multiple of w_stride): W only ever updates on tap
+   * phase upd_cls, so the filtered reference is computed only for that phase and kept
+   * here, contiguous (xs[k] = xf[n - D k]), with its energy. The weighted reference
+   * H(x) for it is kept every sample in x_hist (xf = S_hat * H(x) = H(S_hat * x)). */
+  uint8_t  sparse;
+  uint32_t upd_cls;
+  float    xs[2U * ANC_W_TAPS_MAX];
+  uint32_t xsi;
+  float    xs_energy;
+  uint32_t xs_recalc;
+  float    s_w_energy;                /* energy of s_hat through the weighting filter */
+  /* Calibration, cal_mode 1. */
+  uint8_t  cal_mode;
+  uint32_t val_len;                   /* validation length, samples */
+  Anc_Bq   cal_hp, cal_lp;            /* probe band 20-1000 Hz */
+  Anc_BqState cal_hp_s, cal_lp_s;
+  float    cal_band_gain;             /* scales the band part to ~unit RMS */
+  float    u_energy;                  /* sum of u^2 over the S window (running) */
+  Anc_Bq   band_hp, band_lp;          /* 50-500 Hz measurement band */
+  Anc_BqState be_hp, be_lp, br_hp, br_lp;  /* error mic and residual in that band */
+  float    q_eb_acc, v_e_acc, v_r_acc, v_eb_acc, v_rb_acc;
+  uint32_t v_count;
+  float    min_band_snr_db, max_band_resid_db;
+  float    cal_snr_band_db;           /* calibration SNR within 50-500 Hz */
+  float    val_resid_db;              /* validation residual (broadband), dB */
+  float    val_resid_band_db;         /* validation residual within 50-500 Hz, dB */
+  uint32_t path_delay;                /* largest s_hat tap */
+  /* Adaptation gate. */
+  uint8_t  gate;
+  Anc_Bq   gate_lp;
+  Anc_BqState gate_s;
+  float    gate_pw;                   /* smoothed reference band power */
+  float    gate_att, gate_rel;        /* smoothing coefficients */
+  float    gate_bg;                   /* that power during calibration's silence */
+  float    gate_on_ratio, gate_off_ratio;
+  uint32_t gate_fade_len, gate_quiet;
+  uint8_t  gate_present;              /* noise present (adapting) */
+  /* Anti-noise ramp. */
+  float    out_gain, ramp_step;
+  /* Diagnostics. */
+  Anc_Stats st;
+  volatile uint8_t st_reset;          /* set by Anc_TakeStats, cleared by Anc_Process */
 } Anc;
 
 void Anc_Init(Anc *a, float fs, float probe_level);
 
-/* One frame: ref = reference mic, err = error mic (both -1..1). Returns the anti-noise
+/* Defaults: preset 0 = baseline, 1 = snore algorithm (all features on). */
+void Anc_DefaultConfig(Anc_Config *c, uint8_t preset);
+/* Apply settings: after Anc_Init(), before the first Anc_Process(). */
+void Anc_Configure(Anc *a, float fs, const Anc_Config *c);
+/* Settings that may change while ANC runs (between Anc_Process() calls): step size,
+ * leakage, update interval and gate. */
+void Anc_SetAdapt(Anc *a, const Anc_Config *c);
+/* Copy and restart the statistics (any task; Anc_Process restarts them on its next call). */
+void Anc_TakeStats(Anc *a, Anc_Stats *out);
+/* s_hat's response at hz (not real-time: call from the main loop). */
+void Anc_PathResponse(const Anc *a, float fs, float hz, float *mag_db, float *phase_deg);
+/* 2nd-order Butterworth low-pass (highpass = 0) or high-pass design, and one sample of
+ * it (for measurement filters outside the ANC). */
+void Anc_BqDesign(Anc_Bq *c, float fs, float hz, uint8_t highpass);
+float Anc_BqRun(const Anc_Bq *c, Anc_BqState *s, float x);
+/* Root-sum-square of W's coefficients. */
+float Anc_WNorm(const Anc *a);
+
+/* Limit the ANC to frequencies below hz: a 2nd-order Butterworth low-pass on the
+ * reference (-3 dB at hz, -12 dB per octave above), so the anti-noise has no content
+ * above it either. hz <= 0 turns it off (the default after Anc_Init). Can be called
+ * at any time between Anc_Process() calls; it resets only the filter's own state. */
+void Anc_SetLowpass(Anc *a, float fs, float hz);
+
+/* One frame: ref = reference mic, err = error mic, err_other = the other loop's error
+ * mic (only used with a->cross; pass 0 otherwise), all -1..1. Returns the anti-noise
  * speaker sample (-1..1). The noise source must be silent while a->phase is
  * ANC_CALIBRATE. */
-float Anc_Process(Anc *a, float ref, float err);
+float Anc_Process(Anc *a, float ref, float err, float err_other);
 
 #endif /* ANC_H */
