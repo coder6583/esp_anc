@@ -134,7 +134,13 @@ static i2s_chan_handle_t i2s_rx;
  * 7 = four-mic level monitor, AIN0-AIN3 (see below; not on the STM32),
  * 8 = dual ANC: two ANC loops with two mics and one speaker each (see below; not on the
  *     STM32). The start-up mode. */
-volatile uint8_t audio_mode = 8;
+/* 1 = one ANC system only: start in the single ANC demo (mode 4: reference AIN0, error
+ * AIN1, anti-noise on ANC_SPEAKER) with the other system completely inactive. AIN2 /
+ * AIN3 are not used, the other speaker stays silent (the noise tone, command "n", is
+ * disabled), and dual ANC (mode 8) cannot be started. 0 = dual ANC as the start-up
+ * mode, as before. */
+#define SINGLE_ANC_ONLY 1
+volatile uint8_t audio_mode = SINGLE_ANC_ONLY ? 4 : 8;
 #define TONE_HZ    200.0f
 #define TONE_LEVEL 0.25f     /* peak, fraction of full scale: -12 dBFS */
 static Audio_Tone tone;
@@ -259,7 +265,7 @@ typedef struct
 } Dual_Meas;
 static Dual_Meas dual_meas[2];
 /* The last ANC mode used (4 = single, 8 = dual): where D6 / D7 go from other modes. */
-static volatile uint8_t anc_home_mode = 8;
+static volatile uint8_t anc_home_mode = SINGLE_ANC_ONLY ? 4 : 8;
 
 /* Speaker identification test (audio_mode 5): 1 s of a low tone (440 Hz) on speaker 1
  * (left) with the LED on, then 1 s of a high tone (880 Hz) on speaker 2 (right) with the
@@ -930,7 +936,8 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       /* Anti-noise on ANC_SPEAKER, the noise tone on the other output. The noise source
        * must be silent while the anti-noise speaker -> mic 2 path is learned. */
       out[ANC_SPEAKER] = (int32_t)(anti * 8388607.0f);
-      out[NOISE_SPEAKER] = (anc_play_noise && anc.phase != ANC_CALIBRATE) ? Audio_ToneNext(&anc_noise) : 0;
+      out[NOISE_SPEAKER] = (!SINGLE_ANC_ONLY && anc_play_noise && anc.phase != ANC_CALIBRATE)
+                             ? Audio_ToneNext(&anc_noise) : 0;
     }
     else if (audio_mode == 5)
     {
@@ -1259,7 +1266,11 @@ static void handle_command(const char *line)
   {
     line++;
   }
-  if (line[0] >= '0' && line[0] <= '8' && line[1] == '\0')
+  if (SINGLE_ANC_ONLY && strcmp(line, "8") == 0)
+  {
+    ESP_LOGI(TAG, "dual ANC is disabled (SINGLE_ANC_ONLY in main.c): staying in mode %u", audio_mode);
+  }
+  else if (line[0] >= '0' && line[0] <= '8' && line[1] == '\0')
   {
     audio_mode = (uint8_t)(line[0] - '0');
     if (audio_mode == 4 || audio_mode == 8)
@@ -1296,6 +1307,11 @@ static void handle_command(const char *line)
   else if (strcmp(line, "cal") == 0)
   {
     __atomic_or_fetch(&cmd_presses, CMD_CAL, __ATOMIC_ACQ_REL);
+  }
+  else if (SINGLE_ANC_ONLY && strcmp(line, "n") == 0)
+  {
+    ESP_LOGI(TAG, "noise tone is disabled (SINGLE_ANC_ONLY in main.c): %s stays silent",
+             NOISE_SPEAKER ? "R+/R-" : "L+/L-");
   }
   else if (strcmp(line, "n") == 0)
   {

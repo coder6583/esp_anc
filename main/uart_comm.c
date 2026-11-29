@@ -155,11 +155,10 @@ void uart_comm_poll(void)
     for (int i = 0; i < got; i++)
     {
       char c = (char)chunk[i];
-      if (c == '\r')
-      {
-        continue;
-      }
-      if (c == '\n')
+      /* Either CR or LF ends a line: some terminals (the VS Code monitor) send only CR
+       * for Enter. A CR LF pair gives an empty second line, which is ignored below
+       * (rx_len == 0). */
+      if (c == '\r' || c == '\n')
       {
         if (rx_discarding)
         {
