@@ -30,9 +30,20 @@
 
 #include <stdint.h>
 
-/* Both lengths must be multiples of 4. The cost per sample is about W + S + W
- * multiply-adds while ANC is on, run in the audio interrupt. */
-#define ANC_W_TAPS 64U    /* adaptive filter length (1.3 ms at 48 kHz) */
+/* All lengths must be multiples of 4.
+ *
+ * W is dilated: its taps are w_stride samples apart, so 128 taps span 128 * 8 = 1024
+ * samples (21 ms) instead of 1.3 ms. That is long enough to shape the 50-400 Hz band
+ * through a small speaker and to use the repetition in snoring (its harmonics repeat
+ * every 7-20 ms). Taps that far apart only work on a band-limited reference: the
+ * spacing is chosen from the low-pass (Anc_SetLowpass) so its Nyquist frequency is at
+ * least twice the cutoff, and without a low-pass W is the original 64 adjacent taps.
+ * W is also updated only every w_stride samples, which needs the filtered reference at
+ * those samples only: per sample the cost is about W + (S + W) / w_stride multiply-adds. */
+#define ANC_W_TAPS 128U        /* dilated filter length (taps) */
+#define ANC_W_TAPS_DENSE 64U   /* length with adjacent taps (w_stride 1; 1.3 ms) */
+#define ANC_W_STRIDE_MAX 8U    /* widest tap spacing */
+#define ANC_W_SPAN (ANC_W_TAPS * ANC_W_STRIDE_MAX)   /* reference history it needs */
 #define ANC_S_TAPS 128U   /* secondary path model length (2.7 ms at 48 kHz; the path is
                            * ~0.33 ms of buffers + codec filters + air) */
 #define ANC_F_TAPS 64U    /* feedback (anti-noise -> reference mic) model length, placed
@@ -76,15 +87,33 @@ typedef struct
   uint32_t f_offset;
   uint8_t  neutralize;                /* 1 = subtract the predicted leakage from the reference */
 
+  /* Dilated W (see ANC_W_TAPS): set by Anc_SetLowpass / Anc_SetMaxStride. */
+  float    fs;
+  uint32_t w_stride;                  /* tap spacing, samples (1 = adjacent) */
+  uint32_t max_stride;                /* upper limit on w_stride (ANC_W_STRIDE_MAX) */
+  uint32_t w_n;                       /* taps in use: ANC_W_TAPS, or ANC_W_TAPS_DENSE at 1 */
+  uint32_t upd_phase;                 /* W is updated when this is 0 (every w_stride) */
+  uint32_t upd_count;
+  float    clip_scale;                /* smallest output scale since the last W update */
+
+  /* s_hat's gain over the low-pass band, computed a few iterations per sample after
+   * calibration or an lp change (a single pass took ~30k cycles in one sample). */
+  uint8_t  band_busy, band_cal;
+  uint32_t band_n;
+  float    band_z1, band_z2, band_q1, band_q2, band_sl, band_sls;
+  float    bg_meas;                   /* reference background measured in calibration */
+
   /* Histories, newest first, stored twice so a window never wraps. */
-  float    x_hist[2U * ANC_S_TAPS];   /* reference */
+  float    xl_hist[2U * ANC_W_SPAN];  /* reference (the first ANC_S_TAPS are the window
+                                         s_hat filters, the rest feed the dilated W) */
   float    u_hist[2U * ANC_S_TAPS];   /* calibration noise */
-  float    xf_hist[2U * ANC_W_TAPS];  /* reference filtered through s_hat */
+  float    xf_hist[2U * ANC_W_TAPS];  /* reference filtered through s_hat, one value per
+                                         W update (w_stride samples apart) */
   float    y_hist[2U * ANC_S_TAPS];   /* anti-noise speaker output through the same DC
                                          blocker as the reference, every phase */
   float    y_x1, y_y1;                /* that DC blocker's state */
-  uint32_t xi, ui, fi, yi;
-  float    xf_energy;                 /* sum of xf^2 over the W window (running) */
+  uint32_t li, ui, fi, yi;
+  float    xf_energy;                 /* sum of xf^2 over the W window (w_n values, running) */
   float    x_energy;                  /* sum of reference^2 over the S window (running) */
   float    s_energy;                  /* sum of s_hat^2 (set by calibration) */
   float    s_band;                    /* s_hat's power gain over the band the reference
@@ -137,6 +166,10 @@ void Anc_Init(Anc *a, float fs, float probe_level);
  * above it either. hz <= 0 turns it off (the default after Anc_Init). Can be called
  * at any time between Anc_Process() calls; it resets only the filter's own state. */
 void Anc_SetLowpass(Anc *a, float fs, float hz);
+
+/* Upper limit on W's tap spacing (1..ANC_W_STRIDE_MAX; 1 = the original 64 adjacent
+ * taps), for comparing on the board. When the spacing changes W restarts from zero. */
+void Anc_SetMaxStride(Anc *a, uint32_t n);
 
 /* One frame: ref = reference mic, err = error mic (both -1..1). Returns the anti-noise
  * speaker sample (-1..1). The noise source must be silent while a->phase is

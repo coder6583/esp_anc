@@ -58,6 +58,13 @@
 #define ANC_RUN_FROM_RAM 0
 #if defined(__arm__) && ANC_RUN_FROM_RAM
 #define ANC_RAMFUNC __attribute__((section(".data_anc_ramfunc"), noinline))
+#elif defined(ESP_PLATFORM)
+/* ESP32-S3: run the per-sample code from internal RAM. From flash it goes through the
+ * cache both cores share, and whenever the other core (logging, USB) evicts it, a
+ * sample stalls on the reload: about 1 block in 100 overran its 167 us with the
+ * dilated W until this was set. */
+#include "esp_attr.h"
+#define ANC_RAMFUNC IRAM_ATTR
 #else
 #define ANC_RAMFUNC
 #endif
@@ -83,37 +90,47 @@ void Anc_Init(Anc *a, float fs, float probe_level)
   a->neutralize = ANC_NEUTRALIZE;
   a->f_offset = 1;
   a->phase = ANC_CALIBRATE;
+  a->fs = fs;
+  a->w_stride = 1U;
+  a->max_stride = ANC_W_STRIDE_MAX;
+  a->w_n = ANC_W_TAPS_DENSE;
+  a->clip_scale = 1.0f;
 }
 
-/* Power gains of the reference low-pass alone (e_l) and of the low-pass followed by
- * s_hat (e_ls), from their impulse responses. Without the low-pass: 1 and s_energy.
- * The speaker -> mic path is much weaker at low frequencies than its all-band average
- * (s_energy), so with the low-pass on, s_energy overstates the xf power ~15-25 dB. */
-#define ANC_LP_TAIL 512U   /* samples after s_hat for the low-pass to ring out */
-static void band_gain(const Anc *a, float *e_l, float *e_ls)
+/* Tap spacing for the current low-pass: the widest (up to max_stride) whose Nyquist
+ * frequency, fs / (2 * stride), is at least twice the cutoff, so the low-pass has
+ * already removed what the spaced taps cannot tell apart. No low-pass: adjacent taps. */
+static void update_stride(Anc *a)
 {
-  if (!a->lp_on)
+  uint32_t d = 1U;
+  if (a->lp_on)
   {
-    *e_l = 1.0f;
-    *e_ls = a->s_energy;
+    float lim = a->fs / (4.0f * a->lp_hz);
+    d = (lim >= (float)a->max_stride) ? a->max_stride : (lim >= 1.0f ? (uint32_t)lim : 1U);
+  }
+  if (d < 1U)
+  {
+    d = 1U;
+  }
+  if (d == a->w_stride)
+  {
     return;
   }
-  float z1 = 0.0f, z2 = 0.0f, q1 = 0.0f, q2 = 0.0f, sl = 0.0f, sls = 0.0f;
-  for (uint32_t n = 0; n < ANC_S_TAPS + ANC_LP_TAIL; n++)
-  {
-    float in = (n < ANC_S_TAPS) ? a->s_hat[n] : 0.0f;
-    float y = a->lp_b0 * in + z1;
-    z1 = a->lp_b1 * in - a->lp_a1 * y + z2;
-    z2 = a->lp_b2 * in - a->lp_a2 * y;
-    sls += y * y;
-    float d = (n == 0U) ? 1.0f : 0.0f;
-    float h = a->lp_b0 * d + q1;
-    q1 = a->lp_b1 * d - a->lp_a1 * h + q2;
-    q2 = a->lp_b2 * d - a->lp_a2 * h;
-    sl += h * h;
-  }
-  *e_l = (sl > 0.0f) ? sl : 1.0f;
-  *e_ls = sls;
+  /* A different spacing is a different filter: start W and its history again. */
+  a->w_stride = d;
+  a->w_n = (d == 1U) ? ANC_W_TAPS_DENSE : ANC_W_TAPS;
+  memset(a->w, 0, sizeof(a->w));
+  memset(a->xf_hist, 0, sizeof(a->xf_hist));
+  a->fi = 0;
+  a->xf_energy = 0.0f;
+  a->upd_phase = 0;
+  a->clip_scale = 1.0f;
+}
+
+void Anc_SetMaxStride(Anc *a, uint32_t n)
+{
+  a->max_stride = (n < 1U) ? 1U : (n > ANC_W_STRIDE_MAX ? ANC_W_STRIDE_MAX : n);
+  update_stride(a);
 }
 
 /* Step normalization terms for the current low-pass (after calibration). */
@@ -127,8 +144,64 @@ static void set_band(Anc *a, float e_l, float e_ls)
   }
 }
 
+/* Power gains of the reference low-pass alone (e_l) and of the low-pass followed by
+ * s_hat (e_ls), from their impulse responses; without the low-pass 1 and s_energy.
+ * The speaker -> mic path is much weaker at low frequencies than its all-band average
+ * (s_energy), so with the low-pass on, s_energy overstates the xf power ~15-25 dB.
+ * Done ANC_BAND_CHUNK iterations per sample (band_step) to keep each sample short. */
+#define ANC_LP_TAIL    384U   /* samples after s_hat for the low-pass to ring out */
+#define ANC_BAND_CHUNK 32U
+static void band_start(Anc *a, uint8_t from_cal)
+{
+  a->band_busy = 1;
+  a->band_cal = from_cal;
+  a->band_n = 0;
+  a->band_z1 = a->band_z2 = a->band_q1 = a->band_q2 = 0.0f;
+  a->band_sl = a->band_sls = 0.0f;
+}
+
+ANC_RAMFUNC static void band_step(Anc *a)
+{
+  if (!a->band_busy)
+  {
+    return;
+  }
+  float e_l = 1.0f, e_ls = a->s_energy;
+  if (a->lp_on)
+  {
+    uint32_t end = a->band_n + ANC_BAND_CHUNK;
+    for (; a->band_n < end && a->band_n < ANC_S_TAPS + ANC_LP_TAIL; a->band_n++)
+    {
+      uint32_t n = a->band_n;
+      float in = (n < ANC_S_TAPS) ? a->s_hat[n] : 0.0f;
+      float y = a->lp_b0 * in + a->band_z1;
+      a->band_z1 = a->lp_b1 * in - a->lp_a1 * y + a->band_z2;
+      a->band_z2 = a->lp_b2 * in - a->lp_a2 * y;
+      a->band_sls += y * y;
+      float d = (n == 0U) ? 1.0f : 0.0f;
+      float h = a->lp_b0 * d + a->band_q1;
+      a->band_q1 = a->lp_b1 * d - a->lp_a1 * h + a->band_q2;
+      a->band_q2 = a->lp_b2 * d - a->lp_a2 * h;
+      a->band_sl += h * h;
+    }
+    if (a->band_n < ANC_S_TAPS + ANC_LP_TAIL)
+    {
+      return;   /* more next sample */
+    }
+    e_l = (a->band_sl > 0.0f) ? a->band_sl : 1.0f;
+    e_ls = a->band_sls;
+  }
+  if (a->band_cal)
+  {
+    a->bg_white = a->bg_meas / e_l;
+  }
+  set_band(a, e_l, e_ls);
+  a->band_busy = 0;
+}
+
 void Anc_SetLowpass(Anc *a, float fs, float hz)
 {
+  a->fs = fs;
   a->lp_z1 = a->lp_z2 = 0.0f;
   if (!(hz > 0.0f) || hz >= 0.45f * fs)
   {
@@ -150,12 +223,12 @@ void Anc_SetLowpass(Anc *a, float fs, float hz)
     a->lp_hz = hz;
     a->lp_on = 1;
   }
+  update_stride(a);
   if (a->phase != ANC_CALIBRATE)
   {
-    /* s_hat is known: follow the new band (calibration does this itself). */
-    float e_l, e_ls;
-    band_gain(a, &e_l, &e_ls);
-    set_band(a, e_l, e_ls);
+    /* s_hat is known: follow the new band (calibration does this itself). A
+     * calibration result still being worked out keeps its flag. */
+    band_start(a, (uint8_t)(a->band_busy && a->band_cal));
   }
 }
 
@@ -183,6 +256,21 @@ ANC_RAMFUNC static float dot(const float *a, const float *b, uint32_t n)
   return (s0 + s1) + (s2 + s3);
 }
 
+/* sum of w[k] * x[k * d], k < n (a multiple of 4): the dilated W's output. */
+ANC_RAMFUNC static float dot_stride(const float *w, const float *x, uint32_t n, uint32_t d)
+{
+  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+  const uint32_t d4 = 4U * d;
+  for (uint32_t i = 0; i < n; i += 4U, x += d4)
+  {
+    s0 += w[i] * x[0];
+    s1 += w[i + 1U] * x[d];
+    s2 += w[i + 2U] * x[2U * d];
+    s3 += w[i + 3U] * x[3U * d];
+  }
+  return (s0 + s1) + (s2 + s3);
+}
+
 /* w[k] = keep * w[k] + g * x[k], n a multiple of 4. */
 ANC_RAMFUNC static void axpy(float *w, float keep, float g, const float *x, uint32_t n)
 {
@@ -195,7 +283,7 @@ ANC_RAMFUNC static void axpy(float *w, float keep, float g, const float *x, uint
   }
 }
 
-static float dc_block(float x, float *x1, float *y1)
+ANC_RAMFUNC static float dc_block(float x, float *x1, float *y1)
 {
   float y = x - *x1 + ANC_DC_POLE * *y1;
   *x1 = x;
@@ -242,7 +330,7 @@ static void place_feedback_model(Anc *a)
 /* Window of past anti-noise samples for the feedback model: element j is the output
  * from f_offset + j samples before the current frame (the current frame's own output is
  * not known yet when the reference is cleaned). */
-static const float *feedback_window(const Anc *a)
+ANC_RAMFUNC static const float *feedback_window(const Anc *a)
 {
   return &a->y_hist[a->yi + a->f_offset - 1U];
 }
@@ -296,9 +384,8 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
     a->lp_z2 = a->lp_b2 * x - a->lp_a2 * y;
     x = y;
   }
-  uint32_t xslot = (a->xi == 0U) ? ANC_S_TAPS - 1U : a->xi - 1U;
-  float x_oldest = a->x_hist[xslot];
-  float *xw = push(a->x_hist, &a->xi, ANC_S_TAPS, x);
+  float *xw = push(a->xl_hist, &a->li, ANC_W_SPAN, x);
+  float x_oldest = xw[ANC_S_TAPS];   /* the sample just leaving the s_hat window */
   a->x_energy += x * x - x_oldest * x_oldest;
   /* Recomputed on a different sample from xf_energy, so no sample pays for both. */
   if ((a->t & 1023U) == 512U || a->x_energy < 0.0f)
@@ -364,10 +451,11 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
        * over the band the low-pass passes. */
       float ref_bg = a->quiet_ref_acc / (float)(a->quiet_count ? a->quiet_count : 1U);
       a->s_energy = dot(a->s_hat, a->s_hat, ANC_S_TAPS);
-      float e_l, e_ls;
-      band_gain(a, &e_l, &e_ls);
-      a->bg_white = ref_bg / e_l;
-      set_band(a, e_l, e_ls);
+      /* All-band estimate until band_step has the in-band one (a few ms). */
+      a->bg_white = ref_bg;
+      set_band(a, 1.0f, a->s_energy);
+      a->bg_meas = ref_bg;
+      band_start(a, 1);
       a->leak_reduction_db = (a->leak_acc > 0.0f && a->leak_resid_acc > 0.0f)
                                ? 10.0f * log10f(a->leak_acc / a->leak_resid_acc) : 0.0f;
       a->report_phase = ANC_CALIBRATE;
@@ -377,23 +465,38 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
     return out;
   }
 
-  /* Reference filtered through the secondary path model (kept up to date in OFF too,
-   * so the history is valid when ON starts). */
-  float xf = dot(a->s_hat, xw, ANC_S_TAPS);
-  /* Energy of the W window, updated as the oldest sample drops out: the slot the new
-   * sample goes into still holds the sample from ANC_W_TAPS steps ago. */
-  uint32_t slot = (a->fi == 0U) ? ANC_W_TAPS - 1U : a->fi - 1U;
-  float oldest = a->xf_hist[slot];
-  float *fw = push(a->xf_hist, &a->fi, ANC_W_TAPS, xf);
-  a->xf_energy += xf * xf - oldest * oldest;
-  if ((a->t & 1023U) == 0U || a->xf_energy < 0.0f)
+  band_step(a);
+
+  /* W is updated every w_stride samples. Its gradient needs the filtered reference
+   * at the taps' delays, 0, w_stride, 2 * w_stride ..., which are exactly the update
+   * samples: xf is computed only there, one value per update. */
+  const uint32_t n_w = a->w_n;
+  uint8_t update = (a->upd_phase == 0U);
+  if (++a->upd_phase >= a->w_stride)
   {
-    a->xf_energy = dot(fw, fw, ANC_W_TAPS);   /* clear accumulated rounding */
+    a->upd_phase = 0;
+  }
+  float *fw = &a->xf_hist[a->fi];
+  if (update)
+  {
+    /* Reference filtered through the secondary path model (kept up to date in OFF too,
+     * so the history is valid when ON starts). */
+    float xf = dot(a->s_hat, xw, ANC_S_TAPS);
+    /* Energy of the W window, updated as the oldest value drops out: the slot the new
+     * value goes into still holds the one from n_w updates ago. */
+    uint32_t slot = (a->fi == 0U) ? n_w - 1U : a->fi - 1U;
+    float oldest = a->xf_hist[slot];
+    fw = push(a->xf_hist, &a->fi, n_w, xf);
+    a->xf_energy += xf * xf - oldest * oldest;
+    if ((++a->upd_count & 1023U) == 0U || a->xf_energy < 0.0f)
+    {
+      a->xf_energy = dot(fw, fw, n_w);   /* clear accumulated rounding */
+    }
   }
 
   if (a->phase == ANC_ON && a->cal_ok && a->enabled)
   {
-    out = dot(a->w, xw, ANC_W_TAPS);
+    out = (a->w_stride == 1U) ? dot(a->w, xw, n_w) : dot_stride(a->w, xw, n_w, a->w_stride);
     float mag = fabsf(out);
     uint8_t clipped = (mag > a->max_out);
     float scale = 1.0f;
@@ -401,6 +504,10 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
     {
       scale = a->max_out / mag;
       out *= scale;
+      if (scale < a->clip_scale)
+      {
+        a->clip_scale = scale;   /* W is scaled at the next update */
+      }
     }
     if (clipped)
     {
@@ -418,28 +525,34 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
       a->clip_score = 0;
       a->resets++;
       out = 0.0f;
+      a->clip_scale = 1.0f;
     }
 
-    /* FxLMS, normalized by the energy of the filtered reference in the window (NLMS;
-     * follows sudden sounds at once), with a floor for a quiet room (see above). */
-    float p = a->xf_energy;
-    /* When a sound starts, the error mic hears it before the filtered reference has
-     * built up (s_hat delays it): also normalize by the raw reference energy through
-     * s_hat's gain, which rises as soon as the reference mic hears the sound. */
-    float p_ref = a->x_energy * a->s_band * ((float)ANC_W_TAPS / (float)ANC_S_TAPS)
-                  * ANC_REF_NORM_WEIGHT;
-    if (p < p_ref)
+    if (update)
     {
-      p = p_ref;
+      /* FxLMS, normalized by the energy of the filtered reference in the window (NLMS;
+       * follows sudden sounds at once), with a floor for a quiet room (see above). */
+      float p = a->xf_energy;
+      /* When a sound starts, the error mic hears it before the filtered reference has
+       * built up (s_hat delays it): also normalize by the raw reference energy through
+       * s_hat's gain, which rises as soon as the reference mic hears the sound. */
+      float p_ref = a->x_energy * a->s_band * ((float)n_w / (float)ANC_S_TAPS)
+                    * ANC_REF_NORM_WEIGHT;
+      if (p < p_ref)
+      {
+        p = p_ref;
+      }
+      if (p < (float)n_w * a->xf_floor)
+      {
+        p = (float)n_w * a->xf_floor;
+      }
+      /* mu_w and leak are per sample: one update stands for w_stride samples. */
+      float g = a->mu_w * (float)a->w_stride * e / p;
+      /* Leaky FxLMS: w = (1 - leak) * w - g * xf, scaled to the limit when over it. */
+      float keep = (1.0f - a->leak * (float)a->w_stride) * a->clip_scale;
+      axpy(a->w, keep, -g, fw, n_w);
+      a->clip_scale = 1.0f;
     }
-    if (p < (float)ANC_W_TAPS * a->xf_floor)
-    {
-      p = (float)ANC_W_TAPS * a->xf_floor;
-    }
-    float g = a->mu_w * e / p;
-    /* Leaky FxLMS: w = (1 - leak) * w - g * xf, scaled to the limit when over it. */
-    float keep = (1.0f - a->leak) * scale;
-    axpy(a->w, keep, -g, fw, ANC_W_TAPS);
   }
 
   uint32_t measure_from = a->period_len - a->measure_len;

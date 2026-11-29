@@ -18,7 +18,7 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
 
-typedef enum { TONE, TWO_TONES, WHITE, LOW_TONE } Noise;
+typedef enum { TONE, TWO_TONES, WHITE, LOW_TONE, SNORE } Noise;
 
 typedef struct
 {
@@ -49,6 +49,18 @@ static float noise_sample(Noise type, int n)
   switch (type)
   {
     case TONE:      return 0.25f * sinf(2.0f * (float)M_PI * 500.0f * t);
+    case SNORE:
+    {
+      /* Snore-like: 95 Hz fundamental wobbling +/-3 %, 6 harmonics, a slow breath
+       * envelope, plus breathy noise. Quasi-periodic, so predictable only over the
+       * pitch period, not by a reference that hears it early. */
+      float ph = 2.0f * (float)M_PI * 95.0f
+                 * (t - 0.03f / (2.0f * (float)M_PI * 0.3f) * cosf(2.0f * (float)M_PI * 0.3f * t));
+      float v = 0.0f;
+      for (int k = 1; k <= 6; k++) v += sinf((float)k * ph + 0.7f * (float)k) / (float)k;
+      float env = 0.6f + 0.4f * sinf(2.0f * (float)M_PI * 0.25f * t);
+      return 0.02f * env * v + 0.002f * rnd();
+    }
     case LOW_TONE:  return 0.05f * sinf(2.0f * (float)M_PI * 200.0f * t);
     case TWO_TONES: return 0.15f * sinf(2.0f * (float)M_PI * 300.0f * t)
                          + 0.15f * sinf(2.0f * (float)M_PI * 700.0f * t + 1.0f);
@@ -66,7 +78,8 @@ static float test_max_out = 0.9f;
 static float quiet_s = 0.0f;   /* noise source silent this long after calibration */
 static float max_anti_quiet;   /* largest anti-noise during that silence */
 static float test_lp_hz = 0.0f;   /* reference low-pass (Anc_SetLowpass), 0 = off */
-static uint8_t test_enabled = 1;  /* 0 = ANC paused after calibration (OFF level) */
+static uint8_t test_enabled = 1;
+static uint32_t test_dil = ANC_W_STRIDE_MAX;   /* Anc_SetMaxStride */  /* 0 = ANC paused after calibration (OFF level) */
 #define TEST_MU_W 0.005f   /* the algorithm's tuned step size; the firmware's may differ */
 
 static void run(const Room *r, float seconds, uint8_t continuous)
@@ -81,6 +94,7 @@ static void run(const Room *r, float seconds, uint8_t continuous)
   anc.neutralize = neutralize;
   anc.mu_w = TEST_MU_W;
   anc.max_out = test_max_out;
+  Anc_SetMaxStride(&anc, test_dil);
   Anc_SetLowpass(&anc, FS, test_lp_hz);
   max_anti = 0.0f;
   max_anti_quiet = 0.0f;
@@ -239,6 +253,29 @@ int main(void)
          lowpath.name, anc.cal_snr_db, lp_off, anc.level_on_db, lp_off - anc.level_on_db);
   CHECK(anc.cal_ok);
   CHECK(lp_off - anc.level_on_db > 20.0f);
+
+  /* Dilated W (lp 400 -> 128 taps 8 apart, 21 ms) vs the original 64 adjacent taps on
+   * a snore-like sound, small speaker, reference NOT early enough for causal ANC: only
+   * the quasi-periodic part can be cancelled, by prediction over the pitch period. */
+  Room snore = { "snore-like, weak LF path, ref late", SNORE, 0.5f, 0.4f, 1.0f, 0.0f, 10, 60, 110, 0, 0.0f, 1 };
+  test_enabled = 0;
+  run(&snore, CAL_S + 12.0f, 1);
+  float sn_off = anc.level_on_db;
+  test_enabled = 1;
+  test_dil = 1;
+  run(&snore, CAL_S + 12.0f, 1);
+  float sn_dense = sn_off - anc.level_on_db;
+  printf("%-34s 64 adjacent taps:  w_n %u stride %u, reduction %5.1f dB\n", snore.name,
+         (unsigned)anc.w_n, (unsigned)anc.w_stride, sn_dense);
+  CHECK(anc.w_stride == 1U && anc.w_n == ANC_W_TAPS_DENSE);
+  test_dil = ANC_W_STRIDE_MAX;
+  run(&snore, CAL_S + 12.0f, 1);
+  float sn_dil = sn_off - anc.level_on_db;
+  printf("%-34s 128 taps x 8:      w_n %u stride %u, reduction %5.1f dB, resets %u\n", snore.name,
+         (unsigned)anc.w_n, (unsigned)anc.w_stride, sn_dil, (unsigned)anc.resets);
+  CHECK(anc.w_stride == 8U && anc.w_n == ANC_W_TAPS);
+  CHECK(anc.resets == 0);
+  CHECK(sn_dil > sn_dense + 3.0f);
   test_lp_hz = 0.0f;
 
   printf("anc tests: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);

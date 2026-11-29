@@ -181,6 +181,9 @@ static Audio_Tone tone;
  * so there the anti-noise mostly adds sound. 0 = no limit. Command "lp <Hz>". */
 #define ANC_LP_HZ 400U
 static volatile uint32_t anc_lp_hz = ANC_LP_HZ;
+/* Widest tap spacing of the dilated ANC filter (1..ANC_W_STRIDE_MAX, command "dil N");
+ * the spacing in use also depends on lp (see anc.h). 1 = the original 64 adjacent taps. */
+static volatile uint32_t anc_dil = ANC_W_STRIDE_MAX;
 static uint32_t anc_lp_applied_single = UINT32_MAX;   /* audio task only */
 static uint32_t anc_lp_applied_dual = UINT32_MAX;
 static volatile uint8_t anc_continuous = ANC_CONTINUOUS;
@@ -412,6 +415,177 @@ static uint32_t play_left;
 static uint32_t led_count;
 static uint8_t led_flash;
 static uint32_t rec_frames;
+
+/* ANC capture (mode 4, commands "cap N", "capm N", "dump"; tools/sweep_capture.py):
+ * records the reference mic and the error mic while ANC runs, at 24 kHz (pairs of
+ * samples averaged; -0.5 dB at 5 kHz), 16 bit, into PSRAM. "cap" also pauses and
+ * resumes ANC every 2 s by itself, so a test sound gets both; "capm" leaves that to
+ * the D6 button / "a". Every change of ANC on/off is logged with its sample index.
+ * "dump" then sends it all as text lines (base64) to the PC. */
+#define CAP_RATE_DIV      2U
+#define CAP_RATE          (48000U / CAP_RATE_DIV)
+#define CAP_MAX_S         64U
+#define CAP_TOGGLE_FRAMES (2U * 48000U)
+#define CAP_EVENTS_MAX    128U
+static int16_t *cap_buf;                  /* interleaved reference, error */
+static uint32_t cap_buf_frames;           /* capacity, CAP_RATE frames */
+static volatile uint32_t cap_len;         /* frames to capture */
+static volatile uint32_t cap_n;           /* frames captured */
+static volatile uint8_t cap_start_req, cap_active, cap_done, cap_auto, cap_dump_req;
+static uint8_t cap_prev_enabled, cap_last_enabled;   /* audio task only */
+static int32_t cap_acc[2];
+static uint32_t cap_sub, cap_toggle_ctr;
+static uint32_t cap_ev_idx[CAP_EVENTS_MAX];
+static uint8_t cap_ev_on[CAP_EVENTS_MAX];
+static volatile uint32_t cap_ev_n;
+
+static void cap_event(uint8_t on)
+{
+  if (cap_ev_n < CAP_EVENTS_MAX)
+  {
+    cap_ev_idx[cap_ev_n] = cap_n;
+    cap_ev_on[cap_ev_n] = on;
+    cap_ev_n++;
+  }
+}
+
+/* Audio task, mode 4, once per frame after Anc_Process. */
+static void cap_frame(int32_t ref, int32_t err)
+{
+  if (cap_start_req)
+  {
+    cap_start_req = 0;
+    cap_n = 0;
+    cap_ev_n = 0;
+    cap_sub = 0;
+    cap_toggle_ctr = 0;
+    cap_acc[0] = cap_acc[1] = 0;
+    cap_prev_enabled = anc.enabled;
+    if (cap_auto)
+    {
+      anc.enabled = 0;   /* start with ANC paused: the first stretch is the reference */
+    }
+    cap_last_enabled = anc.enabled;
+    cap_event(anc.enabled);
+    cap_active = 1;
+  }
+  if (!cap_active)
+  {
+    return;
+  }
+  if (anc.enabled != cap_last_enabled)
+  {
+    cap_last_enabled = anc.enabled;
+    cap_event(anc.enabled);
+  }
+  cap_acc[0] += ref;
+  cap_acc[1] += err;
+  if (++cap_sub == CAP_RATE_DIV)
+  {
+    cap_sub = 0;
+    for (uint32_t ch = 0; ch < 2U; ch++)
+    {
+      int32_t v = cap_acc[ch] / (int32_t)(CAP_RATE_DIV * 256U);   /* 24 -> 16 bit */
+      cap_buf[2U * cap_n + ch] = (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+      cap_acc[ch] = 0;
+    }
+    if (++cap_n >= cap_len)
+    {
+      cap_active = 0;
+      anc.enabled = cap_prev_enabled;
+      cap_done = 1;
+      return;
+    }
+  }
+  if (cap_auto && ++cap_toggle_ctr >= CAP_TOGGLE_FRAMES)
+  {
+    cap_toggle_ctr = 0;
+    anc.enabled = !anc.enabled;
+  }
+}
+
+/* Main loop: send one message, waiting for room (gives up after 3 s: nobody reading). */
+static bool cap_send(const uint8_t *msg, size_t len)
+{
+  int64_t t0 = esp_timer_get_time();
+  while (!uart_send(msg, len))
+  {
+    if (esp_timer_get_time() - t0 > 3000000)
+    {
+      return false;
+    }
+    vTaskDelay(1);
+  }
+  return true;
+}
+
+static size_t base64(uint8_t *dst, const uint8_t *src, size_t n)
+{
+  static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t o = 0;
+  for (size_t i = 0; i < n; i += 3U)
+  {
+    uint32_t v = (uint32_t)src[i] << 16;
+    if (i + 1U < n) v |= (uint32_t)src[i + 1U] << 8;
+    if (i + 2U < n) v |= src[i + 2U];
+    dst[o++] = (uint8_t)tab[(v >> 18) & 63U];
+    dst[o++] = (uint8_t)tab[(v >> 12) & 63U];
+    dst[o++] = (i + 1U < n) ? (uint8_t)tab[(v >> 6) & 63U] : (uint8_t)'=';
+    dst[o++] = (i + 2U < n) ? (uint8_t)tab[v & 63U] : (uint8_t)'=';
+  }
+  return o;
+}
+
+/* Main loop: the whole capture as text. Blocks the main loop while it runs (audio
+ * goes on on the other core). Lines: CAP,begin,<rate>,<channels>,<frames>,<events>,
+ * <lp Hz>,<taps>,<stride>; CAP,ev,<frame>,<1 = ANC on>; D,<n>,<base64 of 48 frames,
+ * little-endian int16, reference then error>; CAP,end,<frames>,<sum of all bytes>. */
+#define CAP_LINE_FRAMES 48U
+static void cap_dump(void)
+{
+  char msg[400];
+  uint32_t n = cap_n, sum = 0;
+  int len = snprintf(msg, sizeof(msg), "\nCAP,begin,%u,2,%lu,%lu,%lu,%lu,%lu\n", (unsigned)CAP_RATE,
+                     (unsigned long)n, (unsigned long)cap_ev_n, (unsigned long)anc.lp_hz,
+                     (unsigned long)anc.w_n, (unsigned long)anc.w_stride);
+  if (!cap_send((const uint8_t *)msg, (size_t)len))
+  {
+    return;
+  }
+  for (uint32_t i = 0; i < cap_ev_n; i++)
+  {
+    len = snprintf(msg, sizeof(msg), "CAP,ev,%lu,%u\n", (unsigned long)cap_ev_idx[i], cap_ev_on[i]);
+    if (!cap_send((const uint8_t *)msg, (size_t)len))
+    {
+      return;
+    }
+  }
+  const uint8_t *bytes = (const uint8_t *)cap_buf;
+  uint32_t lines = 0;
+  for (uint32_t f = 0; f < n; f += CAP_LINE_FRAMES, lines++)
+  {
+    uint32_t k = (n - f < CAP_LINE_FRAMES) ? n - f : CAP_LINE_FRAMES;
+    const uint8_t *src = &bytes[4U * f];
+    for (uint32_t b = 0; b < 4U * k; b++)
+    {
+      sum += src[b];
+    }
+    len = snprintf(msg, sizeof(msg), "D,%lu,", (unsigned long)lines);
+    len += (int)base64((uint8_t *)&msg[len], src, 4U * k);
+    msg[len++] = '\n';
+    if (!cap_send((const uint8_t *)msg, (size_t)len))
+    {
+      ESP_LOGW(TAG, "dump stopped: the PC is not reading");
+      return;
+    }
+    if ((lines & 63U) == 63U)
+    {
+      vTaskDelay(1);   /* let the idle task run (watchdog) */
+    }
+  }
+  len = snprintf(msg, sizeof(msg), "CAP,end,%lu,%lu\n", (unsigned long)n, (unsigned long)sum);
+  cap_send((const uint8_t *)msg, (size_t)len);
+}
 
 /* Serial commands that stand in for button presses: set by the main loop, taken by the
  * audio task at the start of a block (they skip the debounce). */
@@ -804,6 +978,12 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     }
 
     int32_t out[2] = { 0, 0 };
+    if (cap_active && (audio_mode != 4 || app_state != APP_IDLE))
+    {
+      /* Left the ANC demo mid-capture: keep what was recorded. */
+      cap_active = 0;
+      cap_done = 1;
+    }
     if (app_state == APP_RECORDING)
     {
       uint8_t second_half = (rec_split_test && rec_frames >= REC_SPLIT_FRAMES) ? 1U : 0U;
@@ -867,16 +1047,19 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         anc_lp_applied_single = UINT32_MAX;   /* Anc_Init cleared the low-pass */
       }
       uint32_t lp_hz = anc_lp_hz;
-      if (lp_hz != anc_lp_applied_single)
+      uint32_t lp_key = lp_hz | (anc_dil << 24);   /* lp <= 20000 < 2^24 */
+      if (lp_key != anc_lp_applied_single)
       {
+        Anc_SetMaxStride(&anc, lp_key >> 24);
         Anc_SetLowpass(&anc, 48000.0f, (float)lp_hz);
-        anc_lp_applied_single = lp_hz;
+        anc_lp_applied_single = lp_key;
       }
       Anc_Phase phase_before = anc.phase;
       uint32_t t_anc = esp_cpu_get_cycle_count();
       float anti = Anc_Process(&anc, (float)mic[0] * (1.0f / 8388608.0f),
                                (float)mic[1] * (1.0f / 8388608.0f));
       uint32_t dt = esp_cpu_get_cycle_count() - t_anc;
+      cap_frame(mic[0], mic[1]);
       anc_cycles_last = dt;
       volatile uint32_t *phase_max = (phase_before == ANC_CALIBRATE) ? &anc_cycles_max_cal
                                      : (phase_before == ANC_OFF) ? &anc_cycles_max_off : &anc_cycles_max_on;
@@ -913,7 +1096,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
           float out_ms = 2.0f * anc_meas_out_acc / (float)ANC_MEAS_FRAMES;
           anc_out_db = (out_ms > 1e-14f) ? 10.0f * log10f(out_ms) : -140.0f;
           anc_clip_pct = 100.0f * (float)(anc.clip_count - anc_meas_clip0) / (float)ANC_MEAS_FRAMES;
-          float xf_ms = 2.0f * anc.xf_energy / (float)ANC_W_TAPS;
+          float xf_ms = 2.0f * anc.xf_energy / (float)anc.w_n;
           anc_xf_db = (xf_ms > 1e-14f) ? 10.0f * log10f(xf_ms) : -140.0f;
           anc_xf_floor_db = 10.0f * log10f(2.0f * anc.xf_floor);
           anc_meas_out_acc = 0.0f;
@@ -1021,11 +1204,15 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         anc_lp_applied_dual = UINT32_MAX;   /* Anc_Init cleared the low-pass */
       }
       uint32_t lp_hz = anc_lp_hz;
-      if (lp_hz != anc_lp_applied_dual)
+      uint32_t lp_key = lp_hz | (anc_dil << 24);
+      if (lp_key != anc_lp_applied_dual)
       {
-        Anc_SetLowpass(&anc_dual[0], 48000.0f, (float)lp_hz);
-        Anc_SetLowpass(&anc_dual[1], 48000.0f, (float)lp_hz);
-        anc_lp_applied_dual = lp_hz;
+        for (uint32_t i = 0; i < 2U; i++)
+        {
+          Anc_SetMaxStride(&anc_dual[i], lp_key >> 24);
+          Anc_SetLowpass(&anc_dual[i], 48000.0f, (float)lp_hz);
+        }
+        anc_lp_applied_dual = lp_key;
       }
       float anti[2] = { 0.0f, 0.0f };
       uint32_t t_anc = esp_cpu_get_cycle_count();
@@ -1186,6 +1373,11 @@ static void print_help(void)
   ESP_LOGI(TAG, "  c      ANC demo: continuous / alternating 3 s off-on (next calibration)");
   ESP_LOGI(TAG, "  lp N   ANC only below N Hz (now %lu; 0 = full band), takes effect at once",
            (unsigned long)anc_lp_hz);
+  ESP_LOGI(TAG, "  dil N  ANC filter tap spacing up to N (1-%u, now %lu; 1 = original 64 taps)",
+           (unsigned)ANC_W_STRIDE_MAX, (unsigned long)anc_dil);
+  ESP_LOGI(TAG, "  cap N  mode 4: capture both mics N s (max %u), ANC toggling every 2 s; capm N: you toggle",
+           (unsigned)CAP_MAX_S);
+  ESP_LOGI(TAG, "  dump   send the capture to the PC (tools/sweep_capture.py)");
   ESP_LOGI(TAG, "  split  record test: mic 1 first half, mic 2 second half");
   ESP_LOGI(TAG, "  ?      status");
 }
@@ -1252,6 +1444,10 @@ static void print_status(void)
     {
       ESP_LOGI(TAG, "ANC frequency limit: below %lu Hz", (unsigned long)anc_lp_hz);
     }
+    const Anc *fa = (audio_mode == 4) ? &anc : &anc_dual[0];
+    ESP_LOGI(TAG, "ANC filter: %lu taps x %lu samples apart (%.1f ms; dil %lu)",
+             (unsigned long)fa->w_n, (unsigned long)fa->w_stride,
+             (double)((float)(fa->w_n * fa->w_stride) / 48.0f), (unsigned long)anc_dil);
   }
   if (audio_mode == 4)
   {
@@ -1378,6 +1574,85 @@ static void handle_command(const char *line)
       ESP_LOGI(TAG, "ANC frequency limit: below %lu Hz (-3 dB there, -12 dB/octave above)",
                (unsigned long)anc_lp_hz);
     }
+  }
+  else if (strncmp(line, "cap", 3) == 0
+           && (line[3] == '\0' || line[3] == ' ' || (line[3] == 'm' && (line[4] == '\0' || line[4] == ' '))))
+  {
+    uint8_t manual = (line[3] == 'm');
+    const char *arg = &line[manual ? 4 : 3];
+    long secs = CAP_MAX_S;
+    if (*arg == ' ')
+    {
+      char *end;
+      secs = strtol(arg + 1, &end, 10);
+      if (end == arg + 1 || *end != '\0' || secs < 1 || secs > (long)CAP_MAX_S)
+      {
+        ESP_LOGW(TAG, "cap: give a length 1-%u s, e.g. \"cap 60\"", (unsigned)CAP_MAX_S);
+        return;
+      }
+    }
+    if (audio_mode != 4 || app_state != APP_IDLE || anc.phase == ANC_CALIBRATE || !anc.cal_ok)
+    {
+      ESP_LOGW(TAG, "cap: needs mode 4 with ANC calibrated (cal OK) and not recording");
+      return;
+    }
+    if (cap_active || cap_start_req)
+    {
+      ESP_LOGW(TAG, "cap: a capture is already running");
+      return;
+    }
+    if (cap_buf == NULL)
+    {
+      /* PSRAM, once: 96 KB per second; fall back to less if it is not free. */
+      for (uint32_t s = CAP_MAX_S; s >= 8U && cap_buf == NULL; s /= 2U)
+      {
+        cap_buf = heap_caps_malloc((size_t)s * CAP_RATE * 2U * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+        cap_buf_frames = cap_buf ? s * CAP_RATE : 0U;
+      }
+      if (cap_buf == NULL)
+      {
+        ESP_LOGE(TAG, "cap: no PSRAM for the capture buffer");
+        return;
+      }
+    }
+    uint32_t frames = (uint32_t)secs * CAP_RATE;
+    if (frames > cap_buf_frames)
+    {
+      frames = cap_buf_frames;
+    }
+    cap_len = frames;
+    cap_auto = !manual;
+    cap_done = 0;
+    cap_start_req = 1;
+    ESP_LOGI(TAG, "CAP,started,%lu (%.1f s of reference + error mic at %u Hz; ANC %s)",
+             (unsigned long)frames, (double)((float)frames / (float)CAP_RATE), (unsigned)CAP_RATE,
+             manual ? "on/off by D6 / a" : "starts paused, toggles every 2 s");
+  }
+  else if (strcmp(line, "dump") == 0)
+  {
+    if (cap_active || cap_n == 0U || cap_buf == NULL)
+    {
+      ESP_LOGW(TAG, "dump: %s", cap_active ? "capture still running" : "nothing captured yet (cap N)");
+      return;
+    }
+    cap_dump_req = 1;
+  }
+  else if (line[0] == 'd' && line[1] == 'i' && line[2] == 'l' && (line[3] == '\0' || line[3] == ' '))
+  {
+    if (line[3] == ' ')
+    {
+      char *end;
+      long n = strtol(&line[4], &end, 10);
+      if (end == &line[4] || *end != '\0' || n < 1 || n > (long)ANC_W_STRIDE_MAX)
+      {
+        ESP_LOGW(TAG, "dil: give a tap spacing 1-%u, e.g. \"dil 8\" (1 = original filter)",
+                 (unsigned)ANC_W_STRIDE_MAX);
+        return;
+      }
+      anc_dil = (uint32_t)n;
+    }
+    ESP_LOGI(TAG, "ANC filter tap spacing: up to %lu (%s); W restarts if the spacing changes",
+             (unsigned long)anc_dil, anc_dil == 1U ? "original 64 adjacent taps" : "dilated, 128 taps");
   }
   else if (strcmp(line, "c") == 0)
   {
@@ -1572,6 +1847,18 @@ void app_main(void)
 
     /* Button feedback (not on the STM32, which had Live Watch): each press, and what
      * the ANC is doing whenever that changes. */
+    if (cap_done)
+    {
+      cap_done = 0;
+      ESP_LOGI(TAG, "CAP,done,%lu,%lu (%.1f s, %lu ANC on/off changes); \"dump\" sends it",
+               (unsigned long)cap_n, (unsigned long)cap_ev_n, (double)((float)cap_n / (float)CAP_RATE),
+               (unsigned long)cap_ev_n);
+    }
+    if (cap_dump_req)
+    {
+      cap_dump_req = 0;
+      cap_dump();
+    }
     uint32_t presses = anc_btn_presses;
     if (presses != last_anc_presses)
     {
