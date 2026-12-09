@@ -1,0 +1,25 @@
+# Per-sample audio code in internal RAM (IRAM), not flash.
+#
+# Both cores share one flash cache. When core 0 does slow work (logging, "?", the
+# capture dump), it evicts the audio code, and core 1's audio_task then waits on flash
+# for every evicted line: one block took up to ~137 000 cycles (budget 40 000) in dual
+# ANC, which drops audio (overruns / underruns). anc.c's hot functions are already in
+# IRAM (ANC_RAMFUNC); this adds the rest of the path that runs for every sample.
+[mapping:esp_anc_audio]
+archive: libmain.a
+entries:
+    audio (noflash)
+    main:audio_task (noflash)
+    main:Audio_ProcessBlock (noflash)
+    main:Audio_StartPlayback (noflash)
+    main:dual_meas_add (noflash)
+    main:meas_db (noflash)
+    main:anc_toggle (noflash)
+    main:dual_apply_enabled (noflash)
+    main:anc_b_task (noflash)
+    main:b_wait_idle (noflash)
+    main:led_update (noflash)
+    main:cap_frame (noflash)
+    main:cap_event (noflash)
+    main:cap_anc_on (noflash)
+    main:cap_set_anc (noflash)

@@ -1,0 +1,21 @@
+{
+ "file": "room.wav",
+ "description": "room noises",
+ "segments": [
+  {
+   "name": "fan",
+   "start_s": 1.0,
+   "end_s": 9.0
+  },
+  {
+   "name": "pink",
+   "start_s": 10.5,
+   "end_s": 18.5
+  },
+  {
+   "name": "rumble",
+   "start_s": 20.0,
+   "end_s": 28.0
+  }
+ ]
+}

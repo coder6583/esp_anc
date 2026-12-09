@@ -148,8 +148,8 @@ def update(_frame):
         latest = "   ".join(f"{SHORT[ch]} {levels[ch][-1]:.1f}" for ch in range(4))
         title = f"Four codec inputs from {PORT}\n{latest} dBFS"
         if phases is not None:
-            title += (f"\nANC A (AIN0/AIN1 -> L): {PHASES.get(phases[0], phases[0])}   "
-                      f"ANC B (AIN2/AIN3 -> R): {PHASES.get(phases[1], phases[1])}")
+            title += (f"\nANC A (AIN0/AIN1 -> R): {PHASES.get(phases[0], phases[0])}   "
+                      f"ANC B (AIN2/AIN3 -> L): {PHASES.get(phases[1], phases[1])}")
         ax.set_title(title)
     return lines
 

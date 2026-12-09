@@ -1,30 +1,41 @@
-"""Frequency sweep test for the ANC (mode 4): record the reference mic ("incoming") and
-the error mic while test tones play, with ANC switching off and on, and measure the
-reduction at each frequency.
+"""ANC capture test (mode 4 single ANC, or mode 8 dual ANC): record the reference mic
+("incoming") and the error mic while a test sound plays, with ANC switching off and on,
+and measure the reduction: per tone for the frequency sweep, or per frequency band for
+noise (--noise).
 
-1. Make the sweep file once (7 tones, 8 s each, 0.5 s gaps, 1 s silence first):
-       python sweep_capture.py --make-wav sweep_tones.wav
-2. Board in mode 4, calibrated. Close the idf.py / VS Code serial monitor (it holds the
-   port), then:
-       python sweep_capture.py /dev/ttyACM0            (Windows: COM5 or similar)
-   Press Enter, then start playing sweep_tones.wav straight away. The board records
-   64 s; ANC starts paused and toggles every 2 s, so every tone gets off and on stretches.
+1. Make the test sound once:
+       python sweep_capture.py --make-wav sweep_tones.wav     (7 tones, 8 s each)
+       python3 make_noise.py                                  (snore.wav, room.wav)
+2. Board in mode 4 or 8, calibrated. Close the idf.py / VS Code serial monitor (it holds
+   the port), then:
+       python sweep_capture.py /dev/ttyACM0 --play sweep_tones.wav
+       python sweep_capture.py /dev/ttyACM0 --play snore.wav --noise --seconds 32
+   Press Enter; the file plays on the PC's speakers while the board records. ANC starts
+   paused and toggles every 2 s, so every part of the sound gets off and on stretches.
+   Mode 8 records all four mics (A ref, A err, B ref, B err), max 32 s, and switches both
+   loops together; each loop is analysed on its own.
 3. Results, named sweep_<date-time> unless --out is given:
-       <out>_ref.wav, <out>_err.wav   each mic alone (24 kHz, 16 bit)
+       <out>_ref.wav, <out>_err.wav   each mic alone (24 kHz, 16 bit); mode 8:
+                                      <out>_A_ref.wav ... <out>_B_err.wav
        <out>_both.wav                 stereo: left = reference, right = error mic
+                                      (mode 8: <out>_all.wav, 4 channels)
        <out>_events.csv               ANC on/off changes (time in s)
-       <out>_summary.csv              per frequency: levels with ANC off / on, reduction
-       <out>_plot.png                 if matplotlib is installed
+       <out>[_A|_B]_summary.csv       tones: per frequency, levels with ANC off / on
+       <out>[_A|_B]_bands.csv         --noise: per segment and band, levels off / on
+       <out>[_A|_B]_plot.png          if matplotlib is installed
 
    --dump-only fetches the last capture again (if a transfer failed); --analyze PREFIX
-   re-runs the analysis on saved WAVs + events.
+   re-runs the analysis on saved WAVs + events (add --noise [--layout X.json] for noise).
 
-Needs pyserial (capture only). numpy and matplotlib are used if installed, not required.
+Needs pyserial (capture only). --noise needs numpy; for tones numpy and matplotlib are
+used if installed, not required.
 """
 import argparse
 import base64
 import csv
+import json
 import math
+import os
 import struct
 import sys
 import time
@@ -36,6 +47,10 @@ GAP_S = 0.5
 LEAD_S = 1.0
 WIN_S = 0.25       # analysis window
 SETTLE_S = 0.75    # ignored after each ANC on/off change (convergence, fades)
+# Noise analysis bands (Hz): octaves, then the ANC band and everything.
+BANDS = [(50, 100), (100, 200), (200, 400), (400, 800), (800, 1600), (1600, 3200),
+         (3200, 6400), (50, 400), (50, 6400)]
+CH_NAMES = {2: ["ref", "err"], 4: ["A_ref", "A_err", "B_ref", "B_err"]}
 
 try:
     import numpy as np
@@ -79,12 +94,11 @@ def open_port(port, timeout):
 def start_playback(path):
     """Play a WAV on the PC's speakers without waiting. Windows: winsound; WSL: the
     Windows player through powershell.exe; Linux/macOS: aplay / afplay."""
-    import os
     import platform
     import shutil
     import subprocess
     if not os.path.exists(path):
-        sys.exit(f"--play: {path} not found (make it with --make-wav)")
+        sys.exit(f"--play: {path} not found (make it with --make-wav or make_noise.py)")
     if platform.system() == "Windows":
         import winsound
         winsound.PlaySound(os.path.abspath(path), winsound.SND_FILENAME | winsound.SND_ASYNC)
@@ -138,7 +152,8 @@ def wait_for(s, key, seconds):
 
 
 def fetch(s):
-    """Send "dump" and decode the capture. Returns (rate, ref, err, events, info)."""
+    """Send "dump" and decode the capture. Returns (rate, channels, events, info), with
+    channels a list of sample lists (2: ref, err; 4: A ref, A err, B ref, B err)."""
     time.sleep(0.5)            # let anything still arriving (logs, a cut-off dump) land
     s.reset_input_buffer()
     _rx.clear()
@@ -150,20 +165,23 @@ def fetch(s):
     while header is None:
         line = read_line(s, deadline)
         if line is None:
-            sys.exit("no CAP,begin from the board (is it in mode 4 with a capture?)")
+            sys.exit("no CAP,begin from the board (is it in mode 4 or 8 with a capture?)")
         if line.startswith("CAP,begin"):
             header = line.split(",")
-        elif "W (" in line:
+        elif "W (" in line and "dump:" in line:
             sys.exit("board: " + line)
     rate, nch, frames, nev = (int(header[2]), int(header[3]), int(header[4]), int(header[5]))
+    if nch not in CH_NAMES:
+        sys.exit(f"unexpected channel count {nch}")
     info = {"lp_hz": int(header[6]), "taps": int(header[7]), "stride": int(header[8])}
+    fb = 2 * nch               # bytes per frame
     events, data, total = [], bytearray(), 0
     seq = 0
     t0 = time.time()
     while True:
         line = read_line(s, time.time() + 10)
         if line is None:
-            raise DumpError(f"transfer stalled after {len(data) // 4} of {frames} frames")
+            raise DumpError(f"transfer stalled after {len(data) // fb} of {frames} frames")
         if line.startswith("CAP,ev,"):
             p = line.split(",")
             events.append((int(p[2]), int(p[3])))
@@ -173,49 +191,53 @@ def fetch(s):
                 n = int(p[1])
                 chunk = base64.b64decode(p[2], validate=True)
             except (ValueError, IndexError, base64.binascii.Error):
-                raise DumpError(f"damaged line at {len(data) / 4 / rate:.1f} s")
+                raise DumpError(f"damaged line at {len(data) / fb / rate:.1f} s")
             if n != seq:
-                raise DumpError(f"line {seq} missing at {len(data) / 4 / rate:.1f} s (got {n})")
+                raise DumpError(f"line {seq} missing at {len(data) / fb / rate:.1f} s (got {n})")
             seq += 1
+            prev = len(data) // fb
             data += chunk
             total += sum(chunk)
-            if (len(data) // 4) % (rate * 4) < 48:
-                print(f"\r  received {len(data) / 4 / rate:5.1f} / {frames / rate:.1f} s", end="")
+            if prev // (rate * 4) != (len(data) // fb) // (rate * 4):
+                print(f"\r  received {len(data) / fb / rate:5.1f} / {frames / rate:.1f} s", end="")
         elif line.startswith("CAP,end"):
             p = line.split(",")
-            print(f"\r  received {len(data) / 4 / rate:5.1f} s in {time.time() - t0:.1f} s      ")
-            if int(p[2]) != len(data) // 4 or int(p[3]) != (total & 0xFFFFFFFF):
+            print(f"\r  received {len(data) / fb / rate:5.1f} s in {time.time() - t0:.1f} s      ")
+            if int(p[2]) != len(data) // fb or int(p[3]) != (total & 0xFFFFFFFF):
                 raise DumpError("checksum mismatch")
             break
     if len(events) != nev:
         print(f"warning: expected {nev} events, got {len(events)}")
     samples = struct.unpack(f"<{len(data) // 2}h", bytes(data))
-    return rate, list(samples[0::2]), list(samples[1::2]), events, info
+    return rate, [list(samples[c::nch]) for c in range(nch)], events, info
 
 
-def write_wavs(out, rate, ref, err, events):
-    for name, ch in (("ref", ref), ("err", err)):
-        with wave.open(f"{out}_{name}.wav", "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(rate)
-            w.writeframes(struct.pack(f"<{len(ch)}h", *ch))
-    with wave.open(f"{out}_both.wav", "wb") as w:
-        w.setnchannels(2)
+def write_wav(path, rate, chans):
+    with wave.open(path, "wb") as w:
+        w.setnchannels(len(chans))
         w.setsampwidth(2)
         w.setframerate(rate)
-        inter = [v for pair in zip(ref, err) for v in pair]
+        inter = [v for frame in zip(*chans) for v in frame]
         w.writeframes(struct.pack(f"<{len(inter)}h", *inter))
+
+
+def write_wavs(out, rate, chans, events):
+    names = CH_NAMES[len(chans)]
+    for name, ch in zip(names, chans):
+        write_wav(f"{out}_{name}.wav", rate, [ch])
+    write_wav(f"{out}_{'both' if len(chans) == 2 else 'all'}.wav", rate, chans)
     with open(f"{out}_events.csv", "w", newline="") as fh:
         wr = csv.writer(fh)
         wr.writerow(["time_s", "anc_on"])
         for idx, on in events:
             wr.writerow([f"{idx / rate:.4f}", on])
+    return [f"{out}_{n}.wav" for n in names]
 
 
 def load(prefix):
+    names = CH_NAMES[4] if os.path.exists(f"{prefix}_A_ref.wav") else CH_NAMES[2]
     chans = []
-    for name in ("ref", "err"):
+    for name in names:
         with wave.open(f"{prefix}_{name}.wav", "rb") as w:
             rate = w.getframerate()
             raw = w.readframes(w.getnframes())
@@ -224,7 +246,32 @@ def load(prefix):
     with open(f"{prefix}_events.csv") as fh:
         for row in csv.DictReader(fh):
             events.append((round(float(row["time_s"]) * rate), int(row["anc_on"])))
-    return rate, chans[0], chans[1], events
+    return rate, chans, events
+
+
+def loops(chans):
+    """(label, ref, err) per ANC loop: one for mode 4, A and B for mode 8."""
+    if len(chans) == 2:
+        return [("", chans[0], chans[1])]
+    return [("A", chans[0], chans[1]), ("B", chans[2], chans[3])]
+
+
+def state_fn(events, settle):
+    ev = sorted(events)
+
+    def state_at(i0, i1):
+        """ANC state over [i0, i1) if it does not change there and the last change is
+        at least SETTLE_S earlier; None otherwise."""
+        st, last = None, -10 ** 9
+        for idx, on in ev:
+            if idx <= i0:
+                st, last = on, idx
+            elif idx < i1:
+                return None
+        if st is None or i0 - last < settle:
+            return None
+        return st
+    return state_at
 
 
 def tone_power(x, f, rate):
@@ -253,25 +300,13 @@ def db(p):
     return 10.0 * math.log10(p) if p > 1e-14 else -140.0
 
 
-def analyze(out, rate, ref, err, events, info=None):
+def analyze(out, rate, ref, err, events, info=None, label=""):
     win = int(WIN_S * rate)
-    settle = int(SETTLE_S * rate)
     nwin = len(ref) // win
-    ev = sorted(events)
+    state_at = state_fn(events, int(SETTLE_S * rate))
+    tag = f"_{label}" if label else ""
 
-    def state_at(i0, i1):
-        """ANC state over [i0, i1) if it does not change there and the last change is
-        at least SETTLE_S earlier; None otherwise."""
-        st, last = None, -10 ** 9
-        for idx, on in ev:
-            if idx <= i0:
-                st, last = on, idx
-            elif idx < i1:
-                return None
-        if st is None or i0 - last < settle:
-            return None
-        return st
-
+    print(f"\n=== {'ANC ' + label + ': ' if label else ''}tone sweep ===")
     print(f"analysing {nwin} windows of {WIN_S:g} s ({'numpy' if np else 'pure Python, ~30 s'}) ...")
     tone_of = []
     rows = []
@@ -297,7 +332,6 @@ def analyze(out, rate, ref, err, events, info=None):
         e = tone_power(err[k * win:(k + 1) * win], f, rate)
         res[f]["on" if st else "off"].append((rows[k][j], e))
 
-    print()
     if info:
         print(f"ANC settings: lp {info['lp_hz'] or 'off'} Hz, filter {info['taps']} taps x {info['stride']}")
     hdr = f"{'freq Hz':>8} {'ref dBFS':>9} {'err off':>8} {'err on':>8} {'reduction':>10} {'vs ref':>7}   windows off/on"
@@ -322,16 +356,107 @@ def analyze(out, rate, ref, err, events, info=None):
                         f"{red:.1f}", f"{red_ref:.1f}", len(off), len(on)])
     print("\nLevels are of the tone's own frequency (sine peak, dBFS). reduction = error mic with ANC off"
           " minus on;\nvs ref = the same after correcting for any change in the reference mic level.")
-    with open(f"{out}_summary.csv", "w", newline="") as fh:
+    with open(f"{out}{tag}_summary.csv", "w", newline="") as fh:
         wr = csv.writer(fh)
         wr.writerow(["freq_hz", "ref_dbfs", "err_off_dbfs", "err_on_dbfs", "reduction_db",
                      "reduction_vs_ref_db", "windows_off", "windows_on"])
         wr.writerows(summary)
-    print(f"wrote {out}_summary.csv")
-    plot(out, rate, ref, err, ev, summary, win)
+    print(f"wrote {out}{tag}_summary.csv")
+    plot(f"{out}{tag}", rate, ref, err, sorted(events), win,
+         [str(r[0]) for r in summary if r[4] != ""], [float(r[4]) for r in summary if r[4] != ""],
+         "tone frequency (Hz)")
 
 
-def plot(out, rate, ref, err, ev, summary, win):
+def band_powers(x, rate):
+    """Power (mean square, full scale = 1) in each of BANDS, from a Hann-windowed FFT."""
+    a = np.asarray(x, dtype=float) / 32768.0
+    wnd = np.hanning(len(a))
+    spec = np.abs(np.fft.rfft(a * wnd)) ** 2 / np.sum(wnd ** 2) * 2.0 / len(a)
+    f = np.fft.rfftfreq(len(a), 1.0 / rate)
+    return [float(np.sum(spec[(f >= lo) & (f < hi)])) for lo, hi in BANDS]
+
+
+def analyze_noise(out, rate, ref, err, events, layout=None, info=None, label=""):
+    """Reduction per frequency band for broadband / changing sound, per segment of the
+    played file. Only windows where the reference mic hears the sound (within 25 dB of
+    its loudest) and the ANC state is settled count. Because the sound changes (breaths,
+    swells), 'vs ref' (error / reference power ratio, off vs on) is the fairer figure."""
+    if np is None:
+        sys.exit("--noise needs numpy: pip install numpy (in the Python running this script), "
+                 "or re-run later with --analyze PREFIX --noise using a Python that has it")
+    win = int(WIN_S * rate)
+    nwin = len(ref) // win
+    state_at = state_fn(events, int(SETTLE_S * rate))
+    tag = f"_{label}" if label else ""
+    R = [band_powers(ref[k * win:(k + 1) * win], rate) for k in range(nwin)]
+    E = [band_powers(err[k * win:(k + 1) * win], rate) for k in range(nwin)]
+    total = np.array([r[-1] for r in R])
+    loud = total > np.percentile(total, 95) * 10 ** (-25 / 10)
+
+    # Segments: the layout's times, shifted so its first segment starts where the sound
+    # is first heard (the PC starts playing a moment after the capture starts).
+    segs = [("all", 0.0, nwin * WIN_S)]
+    if layout and layout.get("segments"):
+        first = int(np.argmax(loud)) * WIN_S
+        shift = first - layout["segments"][0]["start_s"]
+        segs = [(s["name"], s["start_s"] + shift + 0.25, s["end_s"] + shift - 0.25)
+                for s in layout["segments"]]
+        print(f"layout {layout.get('file', '')}: sound first heard at {first:.2f} s "
+              f"(file offset {shift:+.2f} s)")
+
+    print(f"\n=== {'ANC ' + label + ': ' if label else ''}noise, reduction per band ===")
+    if info:
+        print(f"ANC settings: lp {info['lp_hz'] or 'off'} Hz, filter {info['taps']} taps x {info['stride']}")
+    rows = []
+    for name, t0, t1 in segs:
+        acc = {"off": [np.zeros(len(BANDS)), np.zeros(len(BANDS)), 0],
+               "on": [np.zeros(len(BANDS)), np.zeros(len(BANDS)), 0]}
+        for k in range(nwin):
+            if not loud[k] or k * WIN_S < t0 or (k + 1) * WIN_S > t1:
+                continue
+            st = state_at(k * win, (k + 1) * win)
+            if st is None:
+                continue
+            a = acc["on" if st else "off"]
+            a[0] += R[k]
+            a[1] += E[k]
+            a[2] += 1
+        n_off, n_on = acc["off"][2], acc["on"][2]
+        print(f"\n[{name}]  {t0:.1f}-{t1:.1f} s, windows off/on {n_off}/{n_on}")
+        hdr = f"{'band Hz':>10} {'ref dBFS':>9} {'err off':>8} {'err on':>8} {'reduction':>10} {'vs ref':>7}"
+        print(hdr)
+        print("-" * len(hdr))
+        if n_off == 0 or n_on == 0:
+            print("  (not enough settled off + on windows with sound: segment missing or too short)")
+            continue
+        for b, (lo, hi) in enumerate(BANDS):
+            r_off, e_off = acc["off"][0][b] / n_off, acc["off"][1][b] / n_off
+            r_on, e_on = acc["on"][0][b] / n_on, acc["on"][1][b] / n_on
+            red = db(e_off) - db(e_on)
+            red_ref = (db(e_off) - db(r_off)) - (db(e_on) - db(r_on))
+            lab = f"{lo}-{hi}" if (lo, hi) not in ((50, 400), (50, 6400)) else \
+                ("ANC 50-400" if hi == 400 else "all")
+            if b == len(BANDS) - 2:
+                print("-" * len(hdr))
+            print(f"{lab:>10} {db((r_off + r_on) / 2) + 3.0:>9.1f} {db(e_off) + 3.0:>8.1f} "
+                  f"{db(e_on) + 3.0:>8.1f} {red:>9.1f} dB {red_ref:>6.1f}")
+            rows.append([name, lab, f"{db((r_off + r_on) / 2) + 3.0:.1f}", f"{db(e_off) + 3.0:.1f}",
+                         f"{db(e_on) + 3.0:.1f}", f"{red:.1f}", f"{red_ref:.1f}", n_off, n_on])
+    print("\nLevels: power in the band as dBFS of a sine with the same power. reduction = error"
+          " mic off minus on;\nvs ref = the same after correcting for the reference mic level"
+          " (use this one for snoring).")
+    with open(f"{out}{tag}_bands.csv", "w", newline="") as fh:
+        wr = csv.writer(fh)
+        wr.writerow(["segment", "band_hz", "ref_dbfs", "err_off_dbfs", "err_on_dbfs", "reduction_db",
+                     "reduction_vs_ref_db", "windows_off", "windows_on"])
+        wr.writerows(rows)
+    print(f"wrote {out}{tag}_bands.csv")
+    ok = [r for r in rows if r[1] not in ("all",)]
+    plot(f"{out}{tag}", rate, ref, err, sorted(events), win,
+         [f"{r[0]}\n{r[1]}" for r in ok], [float(r[6]) for r in ok], "segment / band (Hz)  [vs ref]")
+
+
+def plot(prefix, rate, ref, err, ev, win, labels, values, xlabel):
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -350,7 +475,7 @@ def plot(out, rate, ref, err, ev, summary, win):
 
     lr, le = level(ref), level(err)
     t = [(k + 0.5) * win / rate for k in range(len(lr))]
-    fig, (a1, a2) = plt.subplots(2, 1, figsize=(11, 7))
+    fig, (a1, a2) = plt.subplots(2, 1, figsize=(max(11, 0.5 * len(labels)), 7))
     a1.plot(t, lr, label="reference mic (incoming)")
     a1.plot(t, le, label="error mic")
     end = len(ref) / rate
@@ -362,26 +487,46 @@ def plot(out, rate, ref, err, ev, summary, win):
     a1.set_ylabel("level (dBFS, 0.25 s)")
     a1.legend(loc="lower left")
     a1.grid(alpha=0.3)
-    ok = [r for r in summary if r[4] != ""]
-    labels = [str(r[0]) for r in ok]
-    a2.bar(labels, [float(r[4]) for r in ok], color="tab:blue")
+    a2.bar(range(len(values)), values, color="tab:blue")
+    a2.set_xticks(range(len(values)), labels, fontsize=7 if len(labels) > 10 else 9)
     a2.axhline(0, color="k", lw=0.8)
-    a2.set_xlabel("tone frequency (Hz)")
+    a2.set_xlabel(xlabel)
     a2.set_ylabel("reduction at error mic (dB)")
     a2.grid(axis="y", alpha=0.3)
     fig.tight_layout()
-    fig.savefig(f"{out}_plot.png", dpi=120)
-    print(f"wrote {out}_plot.png")
+    fig.savefig(f"{prefix}_plot.png", dpi=120)
+    print(f"wrote {prefix}_plot.png")
+
+
+def run_analysis(out, rate, chans, events, info, noise, layout):
+    for label, ref, err in loops(chans):
+        if noise:
+            analyze_noise(out, rate, ref, err, events, layout, info, label)
+        else:
+            analyze(out, rate, ref, err, events, info, label)
+
+
+def load_layout(args):
+    path = args.layout or (args.play + ".json" if args.play else None)
+    if path and os.path.exists(path):
+        with open(path) as fh:
+            return json.load(fh)
+    if args.layout:
+        sys.exit(f"--layout: {args.layout} not found")
+    return None
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("port", nargs="?", default="/dev/ttyACM0")
     ap.add_argument("--make-wav", metavar="PATH", help="write the sweep tone file and exit")
-    ap.add_argument("--seconds", type=int, default=64, help="capture length (max 64)")
+    ap.add_argument("--seconds", type=int, default=64, help="capture length (max 64; mode 8: 32)")
     ap.add_argument("--manual", action="store_true", help="you toggle ANC (D6 / a) instead of every 2 s")
     ap.add_argument("--out", help="output name prefix (default sweep_<date-time>)")
     ap.add_argument("--play", metavar="WAV", help="play this file on the PC's speakers when recording starts")
+    ap.add_argument("--noise", action="store_true", help="noise analysis: reduction per frequency band "
+                    "(per segment if the played file has a .json layout); needs numpy")
+    ap.add_argument("--layout", metavar="JSON", help="segment layout (default: <--play file>.json)")
     ap.add_argument("--dump-only", action="store_true", help="fetch the last capture again, no new one")
     ap.add_argument("--analyze", metavar="PREFIX", help="analyse saved files, no board needed")
     args = ap.parse_args()
@@ -389,9 +534,13 @@ def main():
     if args.make_wav:
         make_wav(args.make_wav)
         return
+    if args.noise and np is None:
+        print("note: numpy is not installed here, so the noise analysis will be skipped after the capture;\n"
+              "      run --analyze PREFIX --noise later with a Python that has numpy (e.g. python3).")
+    layout = load_layout(args)
     if args.analyze:
-        rate, ref, err, events = load(args.analyze)
-        analyze(args.analyze, rate, ref, err, events)
+        rate, chans, events = load(args.analyze)
+        run_analysis(args.analyze, rate, chans, events, None, args.noise, layout)
         return
 
     out = args.out or time.strftime("sweep_%Y%m%d_%H%M%S")
@@ -400,15 +549,17 @@ def main():
         if args.play:
             input(f"Press Enter to start: the board records {args.seconds} s and {args.play} plays...")
         else:
-            input(f"Press Enter, then start playing the sweep file straight away ({args.seconds} s capture)...")
+            input(f"Press Enter, then start playing the test sound straight away ({args.seconds} s capture)...")
         s.reset_input_buffer()
         s.write(f"{'capm' if args.manual else 'cap'} {args.seconds}\r\n".encode())
-        wait_for(s, "CAP,started", 5)
+        started = wait_for(s, "CAP,started", 5)
+        frames = int(started.split("CAP,started,")[1].split()[0])
+        secs = frames / 24000.0
         player = start_playback(args.play) if args.play else None
-        print("Playing the sweep. Recording" if player else "GO: play the sweep now. Recording",
+        print(f"Recording {secs:.1f} s" + (" while it plays" if player else ": play the sound now"),
               end="", flush=True)
         t0 = time.time()
-        deadline = t0 + args.seconds + 15
+        deadline = t0 + secs + 15
         while True:
             line = read_line(s, deadline)
             if line is None:
@@ -422,16 +573,20 @@ def main():
             player.terminate()
     for attempt in range(1, 5):
         try:
-            rate, ref, err, events, info = fetch(s)
+            rate, chans, events, info = fetch(s)
             break
         except DumpError as e:
             print(f"\n  transfer problem: {e}; fetching again (try {attempt + 1} of 4)")
     else:
         sys.exit("transfer failed 4 times; the capture is still on the board: try --dump-only")
     s.close()
-    write_wavs(out, rate, ref, err, events)
-    print(f"wrote {out}_ref.wav, {out}_err.wav, {out}_both.wav, {out}_events.csv")
-    analyze(out, rate, ref, err, events, info)
+    files = write_wavs(out, rate, chans, events)
+    print(f"wrote {', '.join(files)}, {out}_{'both' if len(chans) == 2 else 'all'}.wav, {out}_events.csv")
+    if args.noise and np is None:
+        print(f"skipping the noise analysis (no numpy): python3 {sys.argv[0]} --analyze {out} --noise"
+              + (f" --layout {args.play}.json" if layout else ""))
+        return
+    run_analysis(out, rate, chans, events, info, args.noise, layout)
 
 
 if __name__ == "__main__":

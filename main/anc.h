@@ -56,6 +56,14 @@ typedef enum
   ANC_ON
 } Anc_Phase;
 
+/* Calibration verdict (Anc.cal_fail). */
+typedef enum
+{
+  ANC_CAL_GOOD = 0,
+  ANC_CAL_SNR_LOW,      /* the error mic barely heard the speaker (cal_snr_db too low) */
+  ANC_CAL_DELAY_LONG    /* the path is longer than the model (path_delay near its end) */
+} Anc_CalResult;
+
 typedef struct
 {
   /* Settings (Anc_Init). */
@@ -151,9 +159,14 @@ typedef struct
   float    cal_snr_db;    /* calibration noise vs. the error mic's own background, in dB:
                              how clearly the error mic hears the anti-noise speaker */
   uint8_t  cal_ok;        /* 1 = path model trusted; 0 = ANC stays off (anti-noise silent) */
+  uint8_t  cal_fail;      /* why not: Anc_CalResult */
+  uint32_t path_delay;    /* speaker -> error mic delay found by calibration (largest
+                             s_hat tap), samples */
   uint32_t cycles;        /* completed OFF+ON cycles */
   uint32_t clip_score;    /* +4 per anti-noise sample at the output limit, -1 per other */
   uint32_t resets;        /* times W was cleared because it ran away (debugger) */
+  uint32_t faults;        /* times the output was not a number or out of range and the
+                             loop's filters and histories were cleared (see Anc_Process) */
   uint32_t clip_count;    /* anti-noise samples that hit max_out (running total) */
   uint8_t  report;        /* set when a period's level has just been measured */
   Anc_Phase report_phase; /* which period that was (ANC_CALIBRATE, ANC_OFF or ANC_ON) */

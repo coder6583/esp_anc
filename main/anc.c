@@ -9,7 +9,14 @@
 
 #define ANC_MU_S_FAST   0.05f    /* first 0.5 s of calibration: S_hat converges in ~0.1 s */
 #define ANC_MU_S        0.005f   /* rest of calibration: smaller steps average out interference */
-#define ANC_MIN_CAL_SNR_DB (-10.0f) /* below this the path model is too noisy to use */
+#define ANC_MIN_CAL_SNR_DB 15.0f  /* below this the path model is too noisy to use: on the
+                                   * board, loops calibrated at -10..+10 dB (speaker unplugged
+                                   * or far from the error mic) added sound and howled; good
+                                   * placements give 20-46 dB */
+/* Largest usable speaker -> error mic delay (largest s_hat tap). A peak in the last
+ * samples of the model means the real path is longer than the model (or the model is
+ * noise): its phase is wrong, and the loop howls. Good placements measure 60-90. */
+#define ANC_MAX_PATH_DELAY (ANC_S_TAPS - 16U)
 /* W step (normalized). 0.005 settles in ~0.1-0.5 s in simulation but leaves little
  * margin for a secondary path model that is slightly off on the real setup; 0.001 is
  * slower (~1-2 s) and more forgiving. */
@@ -337,9 +344,36 @@ ANC_RAMFUNC static const float *feedback_window(const Anc *a)
 
 static float anc_step(Anc *a, float ref, float err);
 
+/* A NaN or infinity anywhere in the loop never goes away by itself: it reaches the
+ * output, the output goes into y_hist, the feedback model puts it back into the
+ * reference, and the low-pass and DC blocker states keep it forever, so the loop goes
+ * silent for good. Clear everything that adapts or remembers (W, histories, filter
+ * states, running energies) and carry on; the path models from calibration are kept. */
+static void anc_recover(Anc *a)
+{
+  memset(a->w, 0, sizeof(a->w));
+  memset(a->xl_hist, 0, sizeof(a->xl_hist));
+  memset(a->xf_hist, 0, sizeof(a->xf_hist));
+  memset(a->y_hist, 0, sizeof(a->y_hist));
+  memset(a->u_hist, 0, sizeof(a->u_hist));
+  a->lp_z1 = a->lp_z2 = 0.0f;
+  a->ref_x1 = a->ref_y1 = a->err_x1 = a->err_y1 = a->y_x1 = a->y_y1 = 0.0f;
+  a->xf_energy = a->x_energy = 0.0f;
+  a->clip_scale = 1.0f;
+  a->clip_score = 0;
+  a->faults++;
+}
+
 ANC_RAMFUNC float Anc_Process(Anc *a, float ref, float err)
 {
   float out = anc_step(a, ref, err);
+  /* The output is limited to max_out (calibration: probe_amp), so anything outside
+   * +/-1 is a fault; the comparison is also false for NaN. */
+  if (!(fabsf(out) <= 1.0f))
+  {
+    anc_recover(a);
+    out = 0.0f;
+  }
   /* Every output goes into the history, so the feedback model always sees what was played.
    * It goes through the same DC blocker as the reference: the leakage arrives in the
    * reference DC-blocked, and an unfiltered prediction would leave a low-frequency
@@ -446,7 +480,18 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
       float heard = with_noise - background;
       a->cal_snr_db = (heard > 0.0f && background > 0.0f) ? 10.0f * log10f(heard / background)
                       : (heard > 0.0f ? 60.0f : -60.0f);
-      a->cal_ok = (a->cal_snr_db >= a->min_cal_snr_db);
+      uint32_t peak = 0;
+      for (uint32_t k = 1; k < ANC_S_TAPS; k++)
+      {
+        if (fabsf(a->s_hat[k]) > fabsf(a->s_hat[peak]))
+        {
+          peak = k;
+        }
+      }
+      a->path_delay = peak;
+      a->cal_fail = (a->cal_snr_db < a->min_cal_snr_db) ? ANC_CAL_SNR_LOW
+                    : (peak > ANC_MAX_PATH_DELAY) ? ANC_CAL_DELAY_LONG : ANC_CAL_GOOD;
+      a->cal_ok = (a->cal_fail == ANC_CAL_GOOD);
       /* Step floor: the reference background through s_hat (white-noise estimate),
        * over the band the low-pass passes. */
       float ref_bg = a->quiet_ref_acc / (float)(a->quiet_count ? a->quiet_count : 1U);

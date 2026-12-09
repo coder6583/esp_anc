@@ -81,6 +81,8 @@ static float test_lp_hz = 0.0f;   /* reference low-pass (Anc_SetLowpass), 0 = of
 static uint8_t test_enabled = 1;
 static uint32_t test_dil = ANC_W_STRIDE_MAX;   /* Anc_SetMaxStride */  /* 0 = ANC paused after calibration (OFF level) */
 #define TEST_MU_W 0.005f   /* the algorithm's tuned step size; the firmware's may differ */
+static int poison_at = -1;     /* sample at which a NaN is put into the reference low-pass state */
+static uint8_t out_bad;        /* an output that was NaN, infinite or beyond +/-1 */
 
 static void run(const Room *r, float seconds, uint8_t continuous)
 {
@@ -103,8 +105,11 @@ static void run(const Room *r, float seconds, uint8_t continuous)
   {
     uint8_t was_cal = (anc.phase == ANC_CALIBRATE);
     if (!was_cal) anc.enabled = test_enabled;
+    if (n == poison_at) anc.lp_z1 = NAN;
     float anti = Anc_Process(&anc, ref, err);
-    if (anc.phase != ANC_CALIBRATE && fabsf(anti) > max_anti) max_anti = fabsf(anti);
+    if (!(fabsf(anti) <= 1.0f)) out_bad = 1;
+    /* From the first sample after calibration (the last calibration sample is probe noise). */
+    if (!was_cal && fabsf(anti) > max_anti) max_anti = fabsf(anti);
     /* The noise source is silent during calibration, as the firmware does. */
     if (anc.phase != ANC_CALIBRATE && quiet_end < 0) quiet_end = n + (int)(quiet_s * FS);
     uint8_t quiet = (anc.phase == ANC_CALIBRATE) || n < quiet_end;
@@ -177,12 +182,33 @@ int main(void)
          anc.level_off_db, anc.level_on_db, anc.reduction_db, max_anti);
   CHECK(anc.reduction_db > -1.0f);
   CHECK(max_anti < 0.5f);
-  /* Moderate hum: the speaker is still heard clearly enough to calibrate and cancel the tone. */
+  /* Moderate hum: calibration SNR ~1.5 dB, below the 15 dB minimum. The loop must stay
+   * silent (a model that marginal howled on the board) and change nothing. */
   Room some_hum = hum;
   some_hum.name = "500 Hz tone + moderate hum";
   some_hum.gp = 0.4f;
   some_hum.hum = 0.02f;
-  check(&some_hum, 3.0f);
+  run(&some_hum, CAL_S + 6.0f * 5.0f, 0);
+  printf("%-34s cal SNR %5.1f dB (%s), reduction %5.1f dB, max anti %.3f\n", some_hum.name,
+         anc.cal_snr_db, anc.cal_ok ? "trusted" : "kept off", anc.reduction_db, max_anti);
+  CHECK(!anc.cal_ok && anc.cal_fail == ANC_CAL_SNR_LOW);
+  CHECK(max_anti == 0.0f);
+  CHECK(fabsf(anc.reduction_db) < 1.0f);
+  /* Light hum: the speaker is heard clearly enough to calibrate and cancel the tone. */
+  some_hum.name = "500 Hz tone + light hum";
+  some_hum.hum = 0.002f;
+  check(&some_hum, 10.0f);
+
+  /* Speaker far from the error mic: the path (126 samples) runs past the end of the
+   * model's useful range. Kept off, whatever the SNR, rather than howl. */
+  Room far = tone;
+  far.name = "500 Hz tone, path past the model";
+  far.ds = 126;
+  run(&far, CAL_S + 6.0f, 0);
+  printf("%-34s cal SNR %5.1f dB, delay %u samples, %s\n", far.name, anc.cal_snr_db,
+         (unsigned)anc.path_delay, anc.cal_ok ? "trusted" : "kept off");
+  CHECK(!anc.cal_ok && anc.cal_fail == ANC_CAL_DELAY_LONG);
+  CHECK(max_anti == 0.0f);
 
   /* Anti-noise leaking strongly into the reference mic through the electronics (supply /
    * ground), with the same DMA delay as the secondary path but no air delay. */
@@ -276,6 +302,19 @@ int main(void)
   CHECK(anc.w_stride == 8U && anc.w_n == ANC_W_TAPS);
   CHECK(anc.resets == 0);
   CHECK(sn_dil > sn_dense + 3.0f);
+
+  /* A NaN in the loop (here: the reference low-pass state, which on its own would keep it
+   * forever) must not silence the loop for good: Anc_Process clears the loop's state,
+   * counts a fault, and W adapts again. lp 400, dilated W, continuous, as on the board. */
+  out_bad = 0;
+  poison_at = (int)((CAL_S + 3.0f) * FS);
+  run(&tone, CAL_S + 15.0f, 1);
+  poison_at = -1;
+  printf("%-34s NaN injected 3 s after cal: faults %u, any bad output %s, on %6.1f dBFS vs off %6.1f\n",
+         tone.name, (unsigned)anc.faults, out_bad ? "YES" : "no", anc.level_on_db, off);
+  CHECK(anc.faults == 1U);
+  CHECK(!out_bad);
+  CHECK(anc.level_on_db < off - 20.0f);
   test_lp_hz = 0.0f;
 
   printf("anc tests: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);

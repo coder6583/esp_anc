@@ -1,0 +1,11 @@
+{
+ "file": "snore.wav",
+ "description": "synthetic snoring",
+ "segments": [
+  {
+   "name": "snore",
+   "start_s": 1.0,
+   "end_s": 25.611515351122428
+  }
+ ]
+}
